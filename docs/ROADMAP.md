@@ -1,0 +1,130 @@
+# ESGRAM — Roadmap por slices
+
+Cada **slice** es una rebanada vertical pequeña (1 sesión de pair programming, ~1–3 h, diff ≲ 300 líneas) que termina en algo **demostrable**. Detalle del flujo en [PAIR-PROGRAMMING.md](PAIR-PROGRAMMING.md); diseño técnico en [ARQUITECTURA.md](ARQUITECTURA.md).
+
+Leyenda: ⬜ pendiente · 🟨 en curso · ✅ hecho
+
+---
+
+## Fase 0 — Fundaciones
+
+### ✅ S0 · Entorno y esqueleto
+- Instalar `rustup` (toolchain `stable-x86_64-pc-windows-msvc`) + Build Tools de Visual Studio (C++).
+- `git init` propio en `ESGRAM-teacher` (hoy cuelga del repo de `dev/`, que está roto).
+- Workspace de Cargo con `engine`, `dictionary`, `store`, `platform-win`, `dict-tools` y `app` (Tauri 2) vacíos.
+- `rustfmt`, `clippy`, `.gitignore`, script `check` (fmt + clippy + test).
+- **Demo:** `cargo test --workspace` en verde con un test trivial.
+
+## Fase 1 — Motor puro (TDD, sin Windows)
+
+### ✅ S1 · Tildes con diccionario de juguete
+- `sin_tildes()`, índice de des-acentuación con ~200 palabras embebidas.
+- `Engine::on_event` con buffer de palabra y límites (espacio, puntuación, Enter).
+- Respeta mayúsculas: `Accion → Acción`, `ACCION → ACCIÓN`.
+- **Demo:** test `"la accion " → [Backspace(7), Insert("acción ")]`.
+
+### ✅ S2 · Diccionario real es-419
+- `dict-tools`: descarga/lectura de Hunspell (RLA-ES) + lista de frecuencias → índice `fst`.
+- Verificar y documentar licencias en `data/es-419/LICENSES.md`.
+- Benchmarks (`criterion`): carga < 100 ms, búsqueda < 50 µs.
+- **Demo:** CLI `esgram-cli corregir "la informacion del camion"` → `la información del camión`.
+- **Resultado:** carga 6,7 ms, consulta ≈ 1 µs, 98 casos de oro. Ver ARQUITECTURA §5.1.
+
+### ✅ S3 · Ambigüedades y contexto mínimo
+- **Resultado:** lista curada (`overrides.tsv`: 16 `auto`, 18 `ciclo`, 6 `nunca`), contexto `¿`, ciclado y 33 frases reales. Ver ARQUITECTURA §5.2.
+- Clasificación `Unívoca / Ambigua / Desconocida`.
+- Regla de interrogativos/exclamativos tras `¿`/`¡` (`¿que` → `¿qué`).
+- `Command::CorrectOrCycleLast`: ciclar formas por frecuencia (`publico → público → publicó → publico`).
+- **Demo:** batería de tests con frases reales tuyas donde hoy borras palabras.
+
+### ✅ S4 · Signos ¿? y ¡! en el motor
+- Detector de inicio de oración.
+- Modo autocierre (`¿` → `¿|?`) y salto sobre el cierre autoinsertado.
+- Modo apertura retroactiva (`como estas?` → `¿cómo estás?`) solo con buffer confiable.
+- **Demo:** tests de ambos modos + casos de buffer invalidado (no hace nada).
+
+### ⬜ S5 · Deshacer en el motor
+- `Command::UndoLast` y "Retroceso inmediato deshace la autocorrección".
+- **Demo:** tests de ida y vuelta (`accion␣` → `acción␣` → Retroceso → `accion`).
+
+## Fase 2 — Windows, MVP usable a diario
+
+### ⬜ S6 · Hook de solo lectura
+- `WH_KEYBOARD_LL` + `ToUnicodeEx` con flag `0x4` (teclas muertas intactas).
+- `WH_MOUSE_LL` y cambio de foco → `Reset`.
+- **Demo:** binario de consola que imprime las palabras que escribes en el Bloc de notas, sin romper `´ + a = á`.
+
+### ⬜ S7 · Primera corrección real
+- Ejecutor de `EditAction` con `SendInput` Unicode; ignorar eventos propios.
+- Callback del hook solo encola; procesamiento en hilo aparte.
+- **Demo:** escribir `accion ` en el Bloc de notas, Word, navegador y WhatsApp Desktop → `acción `.
+
+### ⬜ S8 · Atajos globales
+- Ciclar/corregir, deshacer, activar/desactivar (ver atajos propuestos en ARQUITECTURA §7).
+- **Demo:** los tres atajos funcionando en dos apps distintas.
+
+### ⬜ S9 · Exclusiones y seguridad
+- Detección del `.exe` en primer plano + lista de exclusión (con valores por defecto).
+- Campos de contraseña vía UI Automation → nunca actuar.
+- **Demo:** no corrige en Windows Terminal ni en un campo de contraseña del navegador.
+
+### ⬜ S10 · Bandeja + config persistente
+- `tray-icon`: activar/desactivar, abrir config, salir. Icono cambia según estado.
+- `config.toml` en `%APPDATA%\esgram\` con recarga al guardar.
+- Inicio con Windows (opcional).
+- **🏁 Hito v0.1 (MVP):** lo usas todo el día en tu máquina.
+
+## Fase 3 — Diccionario que aprende
+
+### ⬜ S11 · Store local
+- SQLite (`rusqlite`): correcciones aceptadas/deshechas, palabras desconocidas (sin texto crudo).
+
+### ⬜ S12 · Aprendizaje por señales
+- 2 deshacer de la misma corrección → excepción. Desconocida repetida N veces → diccionario personal.
+- Frecuencias personales para desempatar al ciclar.
+
+### ⬜ S13 · Contexto por bigramas
+- Aprender de las formas elegidas al ciclar (`esta bien` → `está bien`).
+- Primero solo como sugerencia; autocorrección solo con confianza alta.
+
+### ⬜ S14 · Errores más allá de tildes (opt-in)
+- SymSpell distancia 1 para typos frecuentes (`porqeu → porque`), solo con muy alta confianza.
+- **🏁 Hito v0.5.**
+
+## Fase 4 — Configuración y pulido
+
+### ⬜ S15 · Ventana de configuración
+- UI en Tauri 2 (ya decidido en S0). Atajos, exclusiones (selector de apps abiertas), diccionario personal, estadísticas.
+
+### ⬜ S16 · Feedback visual e instalador
+- Indicador discreto de corrección (toast/overlay), instalador MSI, firma de código (evaluar).
+- **🏁 Hito v1.0.**
+
+## Fase 5 — Inglés y multilenguaje
+
+### ⬜ S17 · Perfil `en-US`
+- Reglas propias: apóstrofos (`dont → don't`), `i → I`, sin tildes.
+
+### ⬜ S18 · Selección de idioma
+- Idioma por app y detección por oración (heurística de palabras frecuentes).
+
+## Fase 6 — Conector de IA (por lotes)
+
+### ⬜ S19 · Paquetes de diccionario
+- Formato abierto de import/export por nicho (médico, legal, tecnología...).
+
+### ⬜ S20 · Conector de IA
+- Envía solo listas de palabras + nicho; recibe una propuesta de cambios que apruebas. Proveedor intercambiable.
+
+---
+
+## Dependencias entre slices
+
+```
+S0 → S1 → S2 → S3 → S4 → S5 ──┐
+             S6 → S7 ─────────┴→ S8 → S9 → S10 (MVP)
+                                          └→ S11 → S12 → S13 → S14 → S15 → S16 (v1.0)
+                                                                          └→ S17 → S18
+                                                                          └→ S19 → S20
+```
+S6 (hook de solo lectura) puede adelantarse en paralelo a S2–S5 si quieres ver Windows antes.

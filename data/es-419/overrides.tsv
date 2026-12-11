@@ -1,0 +1,51 @@
+# Excepciones curadas de es-419 (ver crates/dictionary/src/overrides.rs para el formato).
+# Criterio para `auto` (deben cumplirse las cuatro): (1) ambas formas son válidas en el léxico;
+# (2) la forma con tilde es >= 5 veces más frecuente; (3) la forma sin tilde es de un verbo raro
+# o arcaica; (4) nadie escribe una frase cotidiana natural con la forma sin tilde.
+# Si falla alguna: `ciclo` (solo orden del atajo) o ninguna entrada. `nunca` es la válvula de seguridad.
+
+# --- auto: la forma sin tilde es de un verbo raro (paginar, numerar, musicar, ultimar, ...) ---
+pagina	auto	página
+paginas	auto	páginas
+numero	auto	número
+musica	auto	música
+musicas	auto	músicas
+ultimo	auto	último
+ultima	auto	última
+ultimas	auto	últimas
+ademas	auto	además
+jamas	auto	jamás
+maquina	auto	máquina
+maquinas	auto	máquinas
+medico	auto	médico
+titulo	auto	título
+articulo	auto	artículo
+capitulo	auto	capítulo
+
+# --- ciclo: ambas formas son de uso real; solo se ordena el atajo (nunca se autocorrige) ---
+publico	ciclo	público, publicó, publico
+practica	ciclo	práctica, practica
+practico	ciclo	práctico, practicó, practico
+termino	ciclo	término, terminó, termino
+envio	ciclo	envío, envió
+continuo	ciclo	continuó, continúo, continuo
+deposito	ciclo	depósito, depositó, deposito
+animo	ciclo	ánimo, animó, animo
+critica	ciclo	crítica, critica
+calculo	ciclo	cálculo, calculó, calculo
+valido	ciclo	válido, validó, valido
+liquido	ciclo	líquido, liquidó, liquido
+especifico	ciclo	específico, especificó, especifico
+rio	ciclo	río, rio
+mama	ciclo	mamá, mama
+papa	ciclo	papá, papa
+mas	ciclo	más, mas
+solo	ciclo	solo, sólo
+
+# --- nunca: ortografía de 2010 sin tilde (no deben tocarse aunque falten en el léxico) ---
+guion	nunca
+truhan	nunca
+hui	nunca
+fie	nunca
+lie	nunca
+crie	nunca

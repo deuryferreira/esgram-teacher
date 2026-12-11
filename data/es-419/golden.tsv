@@ -1,0 +1,127 @@
+# Formato: palabra escrita <TAB> resultado. `=` ya es válida (no se toca); `-` desconocida; `~` ambigua; otra cosa = corrección esperada.
+
+# Pares de tilde diacrítica: lo escrito es válido, NUNCA se corrige (problema de S1)
+mi	=
+tu	=
+el	=
+si	=
+se	=
+te	=
+de	=
+mas	=
+aun	=
+como	=
+que	=
+quien	=
+cual	=
+donde	=
+cuando	=
+cuanto	=
+esta	=
+este	=
+solo	=
+porque	=
+
+# Autocorrección unívoca
+accion	acción
+camion	camión
+informacion	información
+tambien	también
+despues	después
+aqui	aquí
+asi	así
+alli	allí
+ahi	ahí
+rapido	rápido
+facil	fácil
+dificil	difícil
+util	útil
+movil	móvil
+codigo	código
+analisis	análisis
+camara	cámara
+telefono	teléfono
+frances	francés
+pais	país
+dia	día
+cafe	café
+sofa	sofá
+cancion	canción
+estacion	estación
+corazon	corazón
+adios	adiós
+quizas	quizás
+atras	atrás
+miercoles	miércoles
+sabado	sábado
+arbol	árbol
+lapiz	lápiz
+razon	razón
+nacion	nación
+situacion	situación
+educacion	educación
+comunicacion	comunicación
+informatica	informática
+tecnologia	tecnología
+politica	política
+energia	energía
+categoria	categoría
+telefonos	teléfonos
+
+# Capitalización
+Accion	Acción
+ACCION	ACCIÓN
+Tambien	También
+TAMBIEN	TAMBIÉN
+Mexico	México
+mexico	México
+America	América
+Dificil	=
+
+# Ya con tilde o sin error: no se toca
+acción	=
+camión	=
+también	=
+casa	=
+perro	=
+hola	=
+gracias	=
+buenos	=
+días	=
+Dificil	=
+
+# Desconocidas
+zxqwv	-
+qwrtp	-
+asdfgh	-
+
+# Excepciones curadas `auto` (S3): válidas pero raras, el usuario casi siempre quiere la forma con tilde
+pagina	página
+paginas	páginas
+numero	número
+musica	música
+ultimo	último
+ademas	además
+jamas	jamás
+maquina	máquina
+medico	médico
+titulo	título
+articulo	artículo
+Pagina	Página
+PAGINAS	PÁGINAS
+Ultimo	Último
+
+# Excepciones `ciclo` y `nunca`: lo escrito es válido y NO se autocorrige (solo el atajo cicla)
+publico	=
+practica	=
+practico	=
+termino	=
+envio	~
+continuo	=
+mama	=
+papa	=
+mas	=
+solo	=
+guion	=
+truhan	=
+Publico	=

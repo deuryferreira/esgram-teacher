@@ -1,0 +1,471 @@
+//! Diccionarios de ESGRAM.
+//!
+//! Slice 1: índice de des-acentuación sobre un diccionario de juguete embebido.
+//! Clave = palabra en minúsculas sin tildes → formas válidas. Ver `docs/ARQUITECTURA.md` §5.
+
+pub mod esgdict;
+pub mod overrides;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use esgdict::Index;
+pub use esgdict::{Form, NO_RANK};
+pub use overrides::{Overrides, Rule};
+
+/// Lista de juguete embebida en el binario (reemplazada por el índice `fst` en el Slice 2).
+const TOY_ES: &str = include_str!("../data/toy-es.txt");
+
+/// Quita las tildes (y la diéresis) de una palabra; conserva la `ñ`.
+pub fn strip_accents(word: &str) -> String {
+    word.chars()
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            'Á' => 'A',
+            'É' => 'E',
+            'Í' => 'I',
+            'Ó' => 'O',
+            'Ú' | 'Ü' => 'U',
+            other => other,
+        })
+        .collect()
+}
+
+/// Resultado de consultar una palabra escrita por el usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// Existe una única forma válida y es distinta de lo escrito: se puede autocorregir.
+    Unambiguous(String),
+    /// Hay varias formas válidas (`esta`/`está`): no se toca sin intervención del usuario.
+    Ambiguous,
+    /// La palabra ya es válida tal cual (o ya trae tilde).
+    Correct,
+    /// No está en el diccionario.
+    Unknown,
+}
+
+/// Diccionario sobre un índice [`esgdict::Index`] (cargado de archivo o construido en memoria).
+#[derive(Debug)]
+pub struct Dictionary {
+    index: Index,
+    overrides: Overrides,
+}
+
+impl Dictionary {
+    /// Carga un archivo `.esgdict` generado por `esgram-dict build`.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, LoadError> {
+        let bytes = std::fs::read(path).map_err(LoadError::Io)?;
+        Self::from_bytes(bytes)
+    }
+
+    /// Crea el diccionario desde los bytes de un `.esgdict`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, LoadError> {
+        Ok(Self {
+            index: Index::from_bytes(bytes).map_err(LoadError::Format)?,
+            overrides: Overrides::new(),
+        })
+    }
+
+    /// Construye un diccionario en memoria desde palabras válidas (sin frecuencias).
+    pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for word in words {
+            let word = word.trim().to_lowercase();
+            if !word.is_empty() {
+                grouped
+                    .entry(strip_accents(&word))
+                    .or_default()
+                    .insert(word);
+            }
+        }
+        let entries = grouped.into_iter().map(|(key, forms)| {
+            let forms = forms
+                .into_iter()
+                .map(|text| Form {
+                    text,
+                    rank: NO_RANK,
+                })
+                .collect();
+            (key, forms)
+        });
+        let bytes = esgdict::encode(entries).expect("las claves de un BTreeMap están ordenadas");
+        Self::from_bytes(bytes).expect("el índice recién codificado es válido")
+    }
+
+    /// Construye un diccionario en memoria desde entradas `(clave, formas)` ya ordenadas por clave.
+    pub fn from_entries(entries: Vec<(String, Vec<Form>)>) -> Result<Self, LoadError> {
+        Self::from_bytes(esgdict::encode(entries).map_err(LoadError::Format)?)
+    }
+
+    /// Diccionario de juguete embebido (Slice 1), útil para pruebas.
+    pub fn toy_es() -> Self {
+        let words = TOY_ES
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'));
+        Self::from_words(words)
+    }
+
+    /// Añade excepciones curadas (o capas combinadas con [`Overrides::layered`]).
+    pub fn with_overrides(mut self, overrides: Overrides) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    /// Formas candidatas para el atajo de ciclado, en orden de preferencia y con la
+    /// capitalización de lo escrito. No incluye lo escrito: el motor lo añade al final.
+    ///
+    /// Orden: regla `ciclo` si existe; si no, la forma `auto` (si hay) y luego por frecuencia.
+    /// Sin nombres propios si se escribió en minúscula, sin formas sin dato de frecuencia
+    /// (salvo que ninguna lo tenga) y como máximo [`MAX_CYCLE`].
+    pub fn cycle_forms(&self, typed: &str) -> Vec<String> {
+        let lower = typed.to_lowercase();
+        let mut texts: Vec<String> = match self.overrides.get(typed) {
+            Some(Rule::Cycle(forms)) => forms.clone(),
+            other => {
+                let mut forms = self.forms(typed);
+                if !typed.chars().next().is_some_and(char::is_uppercase)
+                    && forms.iter().any(|f| is_lowercase(&f.text))
+                {
+                    forms.retain(|f| is_lowercase(&f.text));
+                }
+                if forms.iter().any(|f| f.rank != NO_RANK) {
+                    forms.retain(|f| f.rank != NO_RANK);
+                }
+                let mut texts: Vec<String> = forms.into_iter().map(|f| f.text).collect();
+                if let Some(Rule::Auto(preferred)) = other {
+                    texts.retain(|t| t != preferred);
+                    texts.insert(0, preferred.clone());
+                }
+                texts
+            }
+        };
+        texts.retain(|t| t.to_lowercase() != lower);
+        let mut seen = BTreeSet::new();
+        texts.retain(|t| seen.insert(t.to_lowercase()));
+        texts.truncate(MAX_CYCLE);
+        texts.iter().map(|t| match_case(typed, t)).collect()
+    }
+
+    /// Formas válidas de la palabra escrita (con o sin tildes), más frecuentes primero.
+    pub fn forms(&self, typed: &str) -> Vec<Form> {
+        self.index
+            .get(&strip_accents(&typed.to_lowercase()))
+            .unwrap_or_default()
+    }
+
+    /// Consulta una palabra tal como la escribió el usuario.
+    ///
+    /// La corrección devuelta conserva la capitalización: `Accion → Acción`, `ACCION → ACCIÓN`.
+    pub fn lookup(&self, typed: &str) -> Lookup {
+        // Las excepciones curadas mandan sobre la política base.
+        match self.overrides.get(typed) {
+            Some(Rule::Auto(form)) => return Lookup::Unambiguous(match_case(typed, form)),
+            Some(Rule::Never) => return Lookup::Correct,
+            Some(Rule::Cycle(_)) | None => {}
+        }
+
+        let lower = typed.to_lowercase();
+        let mut candidates = self.forms(typed);
+        if candidates.is_empty() {
+            return Lookup::Unknown;
+        }
+        let typed_capitalized = typed.chars().next().is_some_and(char::is_uppercase);
+
+        // Un nombre propio (`Dificil`) solo compite con la minúscula si el usuario la capitalizó.
+        // Si es la única forma (`mexico` → `México`) se conserva.
+        if !typed_capitalized && candidates.iter().any(|f| is_lowercase(&f.text)) {
+            candidates.retain(|f| is_lowercase(&f.text));
+        }
+
+        // Lo escrito ya es válido: no se toca. (Aunque existan otras formas, el usuario pudo
+        // querer cualquiera; ante la duda no se corrige.)
+        if candidates
+            .iter()
+            .any(|f| f.text.to_lowercase() == lower && (typed_capitalized || is_lowercase(&f.text)))
+        {
+            return Lookup::Correct;
+        }
+
+        match prune_rare(candidates).as_slice() {
+            [only] => Lookup::Unambiguous(match_case(typed, &only.text)),
+            _ => Lookup::Ambiguous,
+        }
+    }
+}
+
+/// Un candidato se considera una rareza si no tiene dato de frecuencia o es más de
+/// [`RARITY_FACTOR`] veces menos frecuente que el mejor (la frecuencia es ~1/rango, ley de Zipf).
+const RARITY_FACTOR: u32 = 50;
+
+/// Máximo de alternativas que ofrece el atajo de ciclado (sin contar lo escrito).
+pub const MAX_CYCLE: usize = 4;
+
+fn prune_rare(candidates: Vec<Form>) -> Vec<Form> {
+    let Some(best) = candidates
+        .iter()
+        .map(|f| f.rank)
+        .filter(|&r| r != NO_RANK)
+        .min()
+    else {
+        return candidates; // ninguno tiene frecuencia: no hay base para descartar
+    };
+    let limit = RARITY_FACTOR * (u32::from(best) + 1);
+    candidates
+        .into_iter()
+        .filter(|f| f.rank != NO_RANK && u32::from(f.rank) <= limit)
+        .collect()
+}
+
+fn is_lowercase(word: &str) -> bool {
+    !word.chars().any(char::is_uppercase)
+}
+
+/// Error al cargar un diccionario.
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    Format(esgdict::FormatError),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Io(e) => write!(f, "no se pudo leer el diccionario: {e}"),
+            LoadError::Format(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Aplica a `word` la capitalización de `model`.
+fn match_case(model: &str, word: &str) -> String {
+    // Un nombre propio (`México`) ya trae su capitalización: solo se respeta el modo `TODO MAYÚSCULAS`.
+    let proper_noun = word.chars().any(char::is_uppercase);
+    let mut letters = model.chars().filter(|c| c.is_alphabetic());
+    let first_upper = letters.next().is_some_and(char::is_uppercase);
+    let rest: Vec<char> = letters.collect();
+    let all_upper = first_upper && !rest.is_empty() && rest.iter().all(|c| c.is_uppercase());
+
+    if all_upper {
+        word.to_uppercase()
+    } else if proper_noun {
+        word.to_string()
+    } else if first_upper {
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect(),
+            None => String::new(),
+        }
+    } else {
+        word.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dict() -> Dictionary {
+        Dictionary::toy_es()
+    }
+
+    #[test]
+    fn strip_accents_quita_tildes_y_conserva_enie() {
+        assert_eq!(strip_accents("canción"), "cancion");
+        assert_eq!(strip_accents("PINGÜINO"), "PINGUINO");
+        assert_eq!(strip_accents("año"), "año");
+    }
+
+    #[test]
+    fn autocorrige_palabra_univoca() {
+        assert_eq!(
+            dict().lookup("accion"),
+            Lookup::Unambiguous("acción".into())
+        );
+        assert_eq!(
+            dict().lookup("camion"),
+            Lookup::Unambiguous("camión".into())
+        );
+    }
+
+    #[test]
+    fn respeta_mayusculas() {
+        assert_eq!(
+            dict().lookup("Accion"),
+            Lookup::Unambiguous("Acción".into())
+        );
+        assert_eq!(
+            dict().lookup("ACCION"),
+            Lookup::Unambiguous("ACCIÓN".into())
+        );
+    }
+
+    #[test]
+    fn palabra_ya_acentuada_es_correcta() {
+        assert_eq!(dict().lookup("acción"), Lookup::Correct);
+        assert_eq!(dict().lookup("ACCIÓN"), Lookup::Correct);
+    }
+
+    #[test]
+    fn palabra_sin_tilde_valida_no_se_toca() {
+        assert_eq!(dict().lookup("casa"), Lookup::Correct);
+    }
+
+    #[test]
+    fn ambiguas_con_forma_sin_tilde_valida_no_se_tocan() {
+        // `esta` es válida (y también `está`): se deja como está.
+        assert_eq!(dict().lookup("esta"), Lookup::Correct);
+        assert_eq!(dict().lookup("como"), Lookup::Correct);
+        assert_eq!(dict().lookup("mi"), Lookup::Correct);
+    }
+
+    #[test]
+    fn ambiguedad_sin_forma_escrita_valida() {
+        let d = Dictionary::from_words(["público", "publicó"]);
+        assert_eq!(d.lookup("publico"), Lookup::Ambiguous);
+    }
+
+    #[test]
+    fn desconocida() {
+        assert_eq!(dict().lookup("zxqwv"), Lookup::Unknown);
+    }
+
+    fn form(text: &str, rank: u16) -> Form {
+        Form {
+            text: text.into(),
+            rank,
+        }
+    }
+
+    #[test]
+    fn nombre_propio_no_vuelve_valida_la_minuscula() {
+        // `Dificil` (apellido) existe, pero `dificil` en minúscula debe corregirse a `difícil`.
+        let d = Dictionary::from_entries(vec![(
+            "dificil".into(),
+            vec![form("difícil", 400), form("Dificil", 4500)],
+        )])
+        .unwrap();
+        assert_eq!(d.lookup("dificil"), Lookup::Unambiguous("difícil".into()));
+        assert_eq!(d.lookup("Dificil"), Lookup::Correct);
+        assert_eq!(d.lookup("Difícil"), Lookup::Correct);
+    }
+
+    #[test]
+    fn nombre_propio_unico_se_conserva() {
+        let d =
+            Dictionary::from_entries(vec![("mexico".into(), vec![form("México", 100)])]).unwrap();
+        assert_eq!(d.lookup("mexico"), Lookup::Unambiguous("México".into()));
+        assert_eq!(d.lookup("MEXICO"), Lookup::Unambiguous("MÉXICO".into()));
+    }
+
+    #[test]
+    fn descarta_candidatos_raros_o_sin_frecuencia() {
+        let d = Dictionary::from_entries(vec![(
+            "cantaria".into(),
+            vec![
+                form("cantaría", 800),
+                form("cantária", 60_000),
+                form("cantariá", NO_RANK),
+            ],
+        )])
+        .unwrap();
+        assert_eq!(d.lookup("cantaria"), Lookup::Unambiguous("cantaría".into()));
+    }
+
+    #[test]
+    fn dos_candidatos_frecuentes_siguen_siendo_ambiguos() {
+        let d = Dictionary::from_entries(vec![(
+            "termino".into(),
+            vec![form("término", 700), form("terminó", 900)],
+        )])
+        .unwrap();
+        assert_eq!(d.lookup("termino"), Lookup::Ambiguous);
+    }
+
+    fn with_rules(entries: Vec<(String, Vec<Form>)>, rules: &str) -> Dictionary {
+        Dictionary::from_entries(entries)
+            .unwrap()
+            .with_overrides(Overrides::parse(rules).unwrap())
+    }
+
+    fn publico_entries() -> Vec<(String, Vec<Form>)> {
+        vec![(
+            "publico".into(),
+            vec![
+                form("público", 1089),
+                form("publico", 11931),
+                form("publicó", 13563),
+            ],
+        )]
+    }
+
+    #[test]
+    fn regla_auto_corrige_aunque_lo_escrito_sea_valido() {
+        let d = with_rules(
+            vec![(
+                "pagina".into(),
+                vec![form("página", 2381), form("pagina", 18514)],
+            )],
+            "pagina\tauto\tpágina\n",
+        );
+        assert_eq!(d.lookup("pagina"), Lookup::Unambiguous("página".into()));
+        assert_eq!(d.lookup("Pagina"), Lookup::Unambiguous("Página".into()));
+        assert_eq!(d.lookup("PAGINA"), Lookup::Unambiguous("PÁGINA".into()));
+        assert_eq!(d.lookup("página"), Lookup::Correct);
+    }
+
+    #[test]
+    fn regla_nunca_impide_la_correccion() {
+        let entries = vec![("guion".into(), vec![form("guión", 3000)])];
+        let sin = Dictionary::from_entries(entries.clone()).unwrap();
+        assert_eq!(sin.lookup("guion"), Lookup::Unambiguous("guión".into()));
+        let con = with_rules(entries, "guion\tnunca\n");
+        assert_eq!(con.lookup("guion"), Lookup::Correct);
+    }
+
+    #[test]
+    fn regla_ciclo_no_autocorrige_pero_ordena_el_atajo() {
+        let d = with_rules(
+            publico_entries(),
+            "publico\tciclo\tpúblico, publicó, publico\n",
+        );
+        assert_eq!(d.lookup("publico"), Lookup::Correct);
+        assert_eq!(d.cycle_forms("publico"), ["público", "publicó"]);
+        assert_eq!(d.cycle_forms("Publico"), ["Público", "Publicó"]);
+        assert_eq!(d.cycle_forms("PUBLICO"), ["PÚBLICO", "PUBLICÓ"]);
+    }
+
+    #[test]
+    fn ciclo_sin_regla_ordena_por_frecuencia_y_omite_lo_escrito() {
+        let d = Dictionary::from_entries(publico_entries()).unwrap();
+        assert_eq!(d.cycle_forms("publico"), ["público", "publicó"]);
+        assert_eq!(d.cycle_forms("público"), ["publico", "publicó"]);
+        assert!(d.cycle_forms("zzz").is_empty());
+    }
+
+    #[test]
+    fn ciclo_omite_nombres_propios_y_formas_sin_frecuencia() {
+        let d = Dictionary::from_entries(vec![(
+            "dificil".into(),
+            vec![
+                form("difícil", 403),
+                form("Dificil", 4557),
+                form("difició", NO_RANK),
+            ],
+        )])
+        .unwrap();
+        assert_eq!(d.cycle_forms("dificil"), ["difícil"]);
+    }
+
+    #[test]
+    fn la_forma_auto_va_primero_en_el_ciclo() {
+        let d = with_rules(publico_entries(), "publico\tauto\tpublicó\n");
+        assert_eq!(d.cycle_forms("publico"), ["publicó", "público"]);
+    }
+}

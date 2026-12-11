@@ -1,0 +1,20 @@
+# Apertura retroactiva (retro_open = true). Marcadores: {start} campo vacío, {reset}, {ciclar}, {bs}, {enter}.
+# Si el esperado lleva `|` se compara también la posición del cursor.
+como estas?	¿cómo estás?
+La informacion es correcta?	¿La información es correcta?
+Hola, como estas? Bien	Hola, ¿cómo estás? Bien
+Hoy es mi ultimo dia, vienes?	Hoy es mi último día, vienes?
+ok. Donde esta la pagina?	ok. ¿Dónde esta la página?
+Me voy. Cuando vienes?	Me voy. ¿Cuándo vienes?
+{start}Que pagina es?	¿Qué página es?
+que?	¿qué?
+{reset}como estas?	como estas?
+ok{enter}como estas?	ok\n¿cómo estás?
+https://x.com/?q=1 	https://x.com/?q=1 
+jaja?	jaja?
+10:30 vienes?	10:30 vienes?
+que bueno!	¡que bueno!
+Gracias por todo!	¡Gracias por todo!
+gracias!	gracias!
+No se que hacer?	¿No se que hacer?
+publico{ciclar} dijo eso?	¿público dijo eso?

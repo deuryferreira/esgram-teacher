@@ -1,0 +1,18 @@
+# Fuentes del diccionario es-419. `esgram-dict fetch` las descarga a data/build/ y
+# verifica el SHA-256: si no coincide, falla y no escribe nada.
+
+[[source]]
+name = "rla-es"
+description = "RLA-ES v2.9 (2025-01-01), variante genérica `es`"
+url = "https://github.com/sbosio/rla-es/releases/download/v2.9/es.oxt"
+sha256 = "b08a1a0e3e044697f63a67184f591f7e2c37bbb53bbfbb4780bcbd84929d6e8c"
+file = "es.oxt"
+# Archivos que se extraen del .oxt (zip) a data/build/rla-es/
+extract = ["es.aff", "es.dic", "LICENSE.md"]
+
+[[source]]
+name = "frequency-words"
+description = "FrequencyWords (OpenSubtitles 2018), 50k palabras más frecuentes en español"
+url = "https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/es/es_50k.txt"
+sha256 = "dcff3ad4316192f4dc4ff7d26e637c6ff314ef1ca0f3f720c5649018a71056c0"
+file = "es_50k.txt"

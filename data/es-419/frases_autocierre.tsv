@@ -1,0 +1,10 @@
+# Autocierre (auto_close = true; retro_open = false). `|` marca el cursor.
+¿	¿|?
+¡	¡|!
+¿Como estas?	¿Cómo estás?|
+Hola ¿que tal? bien	Hola ¿qué tal? bien|
+¿hola{bs}{bs}{bs}{bs}{bs}	|
+¿¡hola!?	¿¡hola!?|
+¿hola!	¿hola!|?
+{reset}¿	¿|
+hola¿	hola¿|

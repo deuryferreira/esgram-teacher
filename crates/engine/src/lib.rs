@@ -1,0 +1,1087 @@
+//! Motor de corrección de ESGRAM.
+//!
+//! Crate puro: no depende del sistema operativo. Recibe eventos de teclado ya
+//! resueltos a caracteres y devuelve acciones de edición. Ver `docs/ARQUITECTURA.md` §4.
+//!
+//! Convención: cuando el motor ve un delimitador (espacio, puntuación), ese carácter
+//! **ya está escrito** en la aplicación. Por eso la corrección borra la palabra *más* el
+//! delimitador y los reescribe.
+//!
+//! `Enter` es especial: el motor nunca corrige en él (en un chat el mensaje ya se envió y no
+//! hay forma segura de editarlo) y olvida lo escrito.
+//!
+//! Principio rector: ante la duda, no tocar. Si el motor no está seguro de qué hay en pantalla
+//! (clic, foco nuevo, texto que no vio), se calla.
+
+mod context;
+mod line;
+#[doc(hidden)]
+pub mod sim;
+
+use context::Sentence;
+use esgram_dictionary::{Dictionary, Lookup};
+use line::{Line, MAX_REWRITE_CHARS, Origin, Seg};
+
+/// Versión del motor, útil para la UI y los logs.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Evento de entrada ya resuelto a carácter por la capa de plataforma.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Carácter escrito (incluye `á`, `ñ`, `¿`...).
+    Char(char),
+    Backspace,
+    /// El buffer deja de ser confiable: clic, flechas, cambio de foco, Ctrl+algo...
+    Reset,
+    /// Como `Reset`, pero la plataforma sabe que lo que viene empieza en un límite conocido
+    /// (campo vacío, inicio de texto): permite abrir `¿` en la primera frase.
+    ResetAtStart,
+}
+
+/// Comando explícito del usuario (atajos de teclado).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Cambia la última palabra por la siguiente forma válida; al agotarlas vuelve a la escrita.
+    CorrectOrCycleLast,
+}
+
+/// Edición que la plataforma debe aplicar sobre la aplicación en primer plano.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditAction {
+    /// Borrar `n` caracteres hacia atrás.
+    Backspace(usize),
+    /// Escribir texto Unicode.
+    Insert(String),
+    /// Mover el cursor `n` caracteres a la izquierda (autocierre de `¿?`).
+    CursorLeft(usize),
+    /// Borrar `n` caracteres hacia delante (tecla Supr).
+    Delete(usize),
+}
+
+/// Opciones del motor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineConfig {
+    /// Al escribir `¿`/`¡` se inserta el cierre y el cursor queda en medio.
+    pub auto_close: bool,
+    /// Al escribir `?`/`!` sin apertura, se inserta `¿`/`¡` al inicio de la oración.
+    pub retro_open: bool,
+}
+
+/// Última edición del motor (para deshacer en S5): lo que había y lo que se escribió.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub before: String,
+    pub after: String,
+}
+
+/// Cierre autoinsertado que sigue a la derecha del cursor.
+#[derive(Debug, Clone, Copy)]
+struct Pending {
+    closer: char,
+    /// Índice, en la línea, del `¿`/`¡` que lo originó.
+    opener_seg: usize,
+}
+
+/// Motor de corrección. Mantiene la palabra en curso y la línea de texto reciente.
+#[derive(Debug)]
+pub struct Engine {
+    dictionary: Dictionary,
+    config: EngineConfig,
+    word: String,
+    line: Line,
+    sentence: Sentence,
+    /// Pila de cierres autoinsertados (siempre a la derecha del cursor).
+    ahead: Vec<Pending>,
+    last_edit: Option<Edit>,
+}
+
+impl Engine {
+    pub fn new(dictionary: Dictionary) -> Self {
+        Self::with_config(dictionary, EngineConfig::default())
+    }
+
+    pub fn with_config(dictionary: Dictionary, config: EngineConfig) -> Self {
+        Self {
+            dictionary,
+            config,
+            word: String::new(),
+            line: Line::default(),
+            sentence: Sentence::default(),
+            ahead: Vec::new(),
+            last_edit: None,
+        }
+    }
+
+    /// Cambia las opciones. Los cierres pendientes se olvidan.
+    pub fn set_config(&mut self, config: EngineConfig) {
+        self.config = config;
+        self.ahead.clear();
+    }
+
+    /// Última edición que hizo el motor, hasta que llegue otra tecla.
+    pub fn last_edit(&self) -> Option<&Edit> {
+        self.last_edit.as_ref()
+    }
+
+    /// Procesa un evento y devuelve las ediciones a aplicar (vacío = nada que hacer).
+    pub fn on_event(&mut self, event: InputEvent) -> Vec<EditAction> {
+        self.last_edit = None;
+        match event {
+            InputEvent::Reset => self.forget(false),
+            InputEvent::ResetAtStart => self.forget(true),
+            InputEvent::Backspace => self.backspace(),
+            InputEvent::Char(c) if is_word_char(c) => {
+                if self.word.is_empty() {
+                    self.resume_adjacent_word();
+                }
+                self.word.push(c);
+                Vec::new()
+            }
+            InputEvent::Char(delimiter) => self.finish_word(delimiter),
+        }
+    }
+
+    /// Ejecuta un comando de usuario y devuelve las ediciones a aplicar.
+    pub fn on_command(&mut self, command: Command) -> Vec<EditAction> {
+        self.last_edit = None;
+        match command {
+            Command::CorrectOrCycleLast => self.cycle_last(),
+        }
+    }
+
+    /// Olvida el texto conocido. `reliable`: lo que venga empieza en un límite conocido.
+    fn forget(&mut self, reliable: bool) -> Vec<EditAction> {
+        self.word.clear();
+        self.line.clear(reliable);
+        self.sentence.reset();
+        self.ahead.clear();
+        Vec::new()
+    }
+
+    /// Cierra la palabra en curso por un delimitador y decide si corregirla.
+    fn finish_word(&mut self, delimiter: char) -> Vec<EditAction> {
+        if matches!(delimiter, '\n' | '\r') {
+            return self.forget(true);
+        }
+        let typed = std::mem::take(&mut self.word);
+        if typed.is_empty() {
+            return self.bare_delimiter(delimiter);
+        }
+
+        // El contexto de oración (`¿que`) manda sobre el diccionario.
+        let fixed = match self.sentence.fix_word(&typed, delimiter) {
+            Some(fixed) => Some((fixed, Origin::Context)),
+            None => match self.dictionary.lookup(&typed) {
+                Lookup::Unambiguous(fixed) => Some((fixed, Origin::Auto)),
+                Lookup::Ambiguous | Lookup::Correct | Lookup::Unknown => None,
+            },
+        };
+
+        let skips_closer = self.takes_closer(delimiter);
+        if !skips_closer
+            && let Some(actions) = self.try_retro_open(&typed, fixed.as_ref(), delimiter)
+        {
+            return actions;
+        }
+
+        self.sentence.on_delimiter(delimiter);
+        let (shown, origin, mut actions) = match fixed {
+            Some((fixed, origin)) => {
+                let to_delete = typed.chars().count() + 1; // palabra + delimitador
+                let actions = vec![
+                    EditAction::Backspace(to_delete),
+                    EditAction::Insert(format!("{fixed}{delimiter}")),
+                ];
+                self.last_edit = Some(Edit {
+                    before: format!("{typed}{delimiter}"),
+                    after: format!("{fixed}{delimiter}"),
+                });
+                (fixed, origin, actions)
+            }
+            None => (typed.clone(), Origin::Typed, Vec::new()),
+        };
+        if skips_closer {
+            // El `?` autoinsertado sigue a la derecha del cursor: se borra en vez de duplicarlo.
+            self.ahead.pop();
+            actions.push(EditAction::Delete(1));
+        }
+        self.line.push_word(typed, shown, origin);
+        self.line.push_punct(delimiter);
+        self.drop_stale_closers();
+        actions
+    }
+
+    /// Delimitador sin palabra delante (`", "`, `¿`, `?` tras otro signo...).
+    fn bare_delimiter(&mut self, delimiter: char) -> Vec<EditAction> {
+        let mut actions = Vec::new();
+        // Solo se autocierra si se sabe que antes del `¿` no hay una letra (¿duplicaría?).
+        let prev_is_known_non_letter = match self.line.segs.last() {
+            Some(Seg::Punct(_)) => true,
+            Some(Seg::Word { .. }) => false,
+            None => self.line.reliable_start,
+        };
+        let closer = match delimiter {
+            '¿' => Some('?'),
+            '¡' => Some('!'),
+            _ => None,
+        };
+
+        if self.takes_closer(delimiter) {
+            self.ahead.pop();
+            actions.push(EditAction::Delete(1));
+        }
+        self.sentence.on_delimiter(delimiter);
+        self.line.push_punct(delimiter);
+
+        if let Some(closer) = closer
+            && self.config.auto_close
+            && prev_is_known_non_letter
+        {
+            self.ahead.push(Pending {
+                closer,
+                opener_seg: self.line.segs.len() - 1,
+            });
+            actions.push(EditAction::Insert(closer.to_string()));
+            actions.push(EditAction::CursorLeft(1));
+            self.last_edit = Some(Edit {
+                before: String::new(),
+                after: closer.to_string(),
+            });
+        }
+        self.drop_stale_closers();
+        actions
+    }
+
+    /// ¿El carácter escrito coincide con el cierre autoinsertado que está a la derecha?
+    fn takes_closer(&self, typed: char) -> bool {
+        self.ahead.last().is_some_and(|p| p.closer == typed)
+    }
+
+    /// Si la línea descartó segmentos antiguos, los índices guardados ya no valen.
+    fn drop_stale_closers(&mut self) {
+        if self.line.truncated {
+            self.ahead.clear();
+        }
+    }
+
+    /// Retroceso: edita la palabra en curso o, si no la hay, el último segmento de la línea.
+    fn backspace(&mut self) -> Vec<EditAction> {
+        if !self.word.is_empty() {
+            self.word.pop();
+            return Vec::new();
+        }
+        match self.line.segs.last() {
+            Some(Seg::Punct(_)) => {
+                let index = self.line.segs.len() - 1;
+                let removed = self.line.pop_punct();
+                let mut actions = Vec::new();
+                if matches!(removed, Some('¿' | '¡')) {
+                    self.sentence.reset();
+                    // Se borró el signo de apertura: su cierre autoinsertado ya sobra.
+                    if self.ahead.last().is_some_and(|p| p.opener_seg == index) {
+                        self.ahead.pop();
+                        actions.push(EditAction::Delete(1));
+                    }
+                }
+                // Sin más cola, el cursor queda pegado a la palabra: se vuelve a editar.
+                if matches!(self.line.segs.last(), Some(Seg::Word { .. })) {
+                    self.resume_adjacent_word();
+                }
+                actions
+            }
+            Some(Seg::Word { .. }) => {
+                // Cursor pegado a una palabra (p. ej. tras ciclarla en curso): se come una letra.
+                self.resume_adjacent_word();
+                self.word.pop();
+                Vec::new()
+            }
+            None => {
+                // Se borra algo que el motor no vio: quizá era el `¿`.
+                self.line.reliable_start = false;
+                self.sentence.reset();
+                self.ahead.clear();
+                Vec::new()
+            }
+        }
+    }
+
+    /// Si el cursor está pegado a la última palabra, vuelve a editarla como palabra en curso:
+    /// así `casa` + Retroceso + `s` da `casas`.
+    fn resume_adjacent_word(&mut self) {
+        if let Some(shown) = self.line.take_trailing_word() {
+            self.word = shown;
+        }
+    }
+
+    /// Cambia la última palabra por la siguiente forma del ciclo.
+    fn cycle_last(&mut self) -> Vec<EditAction> {
+        // Palabra aún en curso: se trata como la última, sin cola.
+        let in_progress = !self.word.is_empty();
+        if in_progress {
+            let typed = std::mem::take(&mut self.word);
+            self.line.push_word(typed.clone(), typed, Origin::Typed);
+        }
+        let Some(index) = self.line.last_word_index() else {
+            return Vec::new();
+        };
+        let Seg::Word { typed, shown, .. } = self.line.segs[index].clone() else {
+            return Vec::new();
+        };
+
+        let mut cycle = self.dictionary.cycle_forms(&typed);
+        cycle.push(typed.clone()); // la escrita siempre cierra el ciclo
+        if !cycle.contains(&shown) {
+            cycle.insert(0, shown.clone());
+        }
+        // Sin alternativas (solo lo escrito): nada que hacer.
+        if cycle.len() < 2 {
+            if in_progress {
+                self.resume_adjacent_word();
+            }
+            return Vec::new();
+        }
+
+        let at = cycle.iter().position(|f| *f == shown).unwrap_or(0);
+        let next = cycle[(at + 1) % cycle.len()].clone();
+        let trailer = self.line.trailer();
+        let to_delete = shown.chars().count() + trailer.chars().count();
+        let actions = vec![
+            EditAction::Backspace(to_delete),
+            EditAction::Insert(format!("{next}{trailer}")),
+        ];
+        self.last_edit = Some(Edit {
+            before: format!("{shown}{trailer}"),
+            after: format!("{next}{trailer}"),
+        });
+        self.line.segs[index] = Seg::Word {
+            typed,
+            shown: next,
+            origin: Origin::Cycled,
+        };
+        actions
+    }
+
+    /// Apertura retroactiva: al escribir `?`/`!` en una oración sin `¿`/`¡`, la reescribe con el
+    /// signo de apertura delante. Solo actúa si todo cuadra (ver `docs/ARQUITECTURA.md` §6);
+    /// ante cualquier duda devuelve `None` y no se toca nada.
+    fn try_retro_open(
+        &mut self,
+        typed: &str,
+        fixed: Option<&(String, Origin)>,
+        delimiter: char,
+    ) -> Option<Vec<EditAction>> {
+        if !self.config.retro_open
+            || !matches!(delimiter, '?' | '!')
+            || self.sentence.opener().is_some()
+            || !self.ahead.is_empty()
+        {
+            return None;
+        }
+        let segs = &self.line.segs;
+        let start = self.line.sentence_start(typed)?;
+
+        // La oración es solo letras, dígitos, espacios y comas: nada de URLs, citas ni código.
+        let span = &segs[start..];
+        if span.first().is_some_and(|s| !matches!(s, Seg::Word { .. })) {
+            return None;
+        }
+        let plain = span.iter().all(|s| match s {
+            Seg::Word { .. } => true,
+            Seg::Punct(c) => c.is_ascii_digit() || *c == ' ' || *c == ',',
+        });
+        if !plain {
+            return None;
+        }
+
+        // Demasiado larga para reescribirla sin parpadeo ni riesgo.
+        let on_screen = self.line.render_from(start).chars().count() + typed.chars().count() + 1;
+        if on_screen > MAX_REWRITE_CHARS {
+            return None;
+        }
+
+        // `jaja?` y `gracias!` no son preguntas: hacen falta ≥ 2 palabras, o un interrogativo suelto.
+        let words = span
+            .iter()
+            .filter(|s| matches!(s, Seg::Word { .. }))
+            .count()
+            + 1;
+        if words < 2 && !(delimiter == '?' && context::is_interrogative(typed)) {
+            return None;
+        }
+
+        // Con coma, el `¿` va tras la última coma y solo si ahí empieza un interrogativo.
+        let mut open_at = start;
+        if let Some(comma) = span.iter().rposition(|s| *s == Seg::Punct(',')) {
+            if delimiter == '!' {
+                return None;
+            }
+            let after = start + comma + 1;
+            let first = (after..segs.len()).find(|&k| segs[k] != Seg::Punct(' '));
+            let (opens_with, at) = match first {
+                Some(k) => match &segs[k] {
+                    Seg::Word { typed, .. } => (typed.as_str(), k),
+                    Seg::Punct(_) => return None,
+                },
+                None => (typed, segs.len()),
+            };
+            if !context::is_interrogative(opens_with) {
+                return None;
+            }
+            open_at = at;
+        }
+
+        // Repaso de la oración con el contexto de S3, como si el `¿` ya hubiera estado.
+        let opener = if delimiter == '?' { '¿' } else { '¡' };
+        let mut sentence = Sentence::default();
+        sentence.on_delimiter(opener);
+        let mut rewritten: Vec<Seg> = Vec::new();
+        for (k, seg) in segs.iter().enumerate().skip(open_at) {
+            match seg {
+                Seg::Word { typed, origin, .. } => {
+                    let next = match segs.get(k + 1) {
+                        Some(Seg::Punct(c)) => *c,
+                        _ => delimiter,
+                    };
+                    // Lo que el usuario eligió con el atajo no se vuelve a tocar.
+                    let context_fix = if *origin == Origin::Cycled {
+                        None
+                    } else {
+                        sentence.fix_word(typed, next)
+                    };
+                    rewritten.push(match context_fix {
+                        Some(fixed) => Seg::Word {
+                            typed: typed.clone(),
+                            shown: fixed,
+                            origin: Origin::Context,
+                        },
+                        None => seg.clone(),
+                    });
+                }
+                Seg::Punct(c) => {
+                    sentence.on_delimiter(*c);
+                    rewritten.push(seg.clone());
+                }
+            }
+        }
+        let (pending_shown, pending_origin) = match sentence.fix_word(typed, delimiter) {
+            Some(fixed) => (fixed, Origin::Context),
+            None => match fixed {
+                Some((fixed, origin)) => (fixed.clone(), *origin),
+                None => (typed.to_string(), Origin::Typed),
+            },
+        };
+
+        let before = format!("{}{typed}{delimiter}", self.line.render_from(open_at));
+        let mut text = String::new();
+        for seg in &rewritten {
+            match seg {
+                Seg::Word { shown, .. } => text.push_str(shown),
+                Seg::Punct(c) => text.push(*c),
+            }
+        }
+        let after = format!("{opener}{text}{pending_shown}{delimiter}");
+        let actions = vec![
+            EditAction::Backspace(before.chars().count()),
+            EditAction::Insert(after.clone()),
+        ];
+
+        self.line.segs.truncate(open_at);
+        self.line.push_punct(opener); // el signo recién escrito también forma parte de la línea
+        self.line.segs.extend(rewritten);
+        self.line
+            .push_word(typed.to_string(), pending_shown, pending_origin);
+        self.line.push_punct(delimiter);
+        self.sentence.on_delimiter(delimiter); // el cierre termina la oración
+        self.last_edit = Some(Edit { before, after });
+        self.drop_stale_closers();
+        Some(actions)
+    }
+}
+
+/// ¿Forma parte de una palabra? (solo letras; el resto delimita.)
+fn is_word_char(c: char) -> bool {
+    c.is_alphabetic()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use EditAction::{Backspace, Insert};
+    use esgram_dictionary::{Form, NO_RANK, Overrides};
+
+    fn engine() -> Engine {
+        Engine::new(Dictionary::toy_es())
+    }
+
+    /// Diccionario pequeño con frecuencias, para probar el ciclado.
+    fn cycling_engine() -> Engine {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        let dict = Dictionary::from_entries(vec![
+            ("accion".into(), vec![form("acción", 300)]),
+            (
+                "esta".into(),
+                vec![form("está", 20), form("esta", 25), form("ésta", NO_RANK)],
+            ),
+            (
+                "publico".into(),
+                vec![
+                    form("público", 1089),
+                    form("publico", 11931),
+                    form("publicó", 13563),
+                ],
+            ),
+        ])
+        .unwrap()
+        .with_overrides(Overrides::parse("publico\tciclo\tpúblico, publicó, publico\n").unwrap());
+        Engine::new(dict)
+    }
+
+    const RETRO: EngineConfig = EngineConfig {
+        auto_close: false,
+        retro_open: true,
+    };
+    const CLOSE: EngineConfig = EngineConfig {
+        auto_close: true,
+        retro_open: false,
+    };
+    const BOTH: EngineConfig = EngineConfig {
+        auto_close: true,
+        retro_open: true,
+    };
+
+    /// Teclea `script` con la configuración dada (motor de juguete) y devuelve la pantalla.
+    fn run(config: EngineConfig, script: &str) -> sim::Screen {
+        let mut e = Engine::with_config(Dictionary::toy_es(), config);
+        sim::run_script(&mut e, script)
+    }
+
+    /// Escribe `text` y devuelve las acciones de la última tecla que produjo alguna.
+    fn type_str(e: &mut Engine, text: &str) -> Vec<EditAction> {
+        let mut last = Vec::new();
+        for c in text.chars() {
+            let actions = e.on_event(InputEvent::Char(c));
+            if !actions.is_empty() {
+                last = actions;
+            }
+        }
+        last
+    }
+
+    /// Simula la pantalla: teclea `text` y aplica las ediciones del motor.
+    fn screen_after(e: &mut Engine, screen: &mut String, text: &str) {
+        for c in text.chars() {
+            screen.push(c);
+            apply(screen, &e.on_event(InputEvent::Char(c)));
+        }
+    }
+
+    fn apply(screen: &mut String, actions: &[EditAction]) {
+        for action in actions {
+            match action {
+                Backspace(n) => {
+                    for _ in 0..*n {
+                        screen.pop();
+                    }
+                }
+                Insert(s) => screen.push_str(s),
+                other => panic!("este helper no soporta {other:?}; usa sim::Screen"),
+            }
+        }
+    }
+
+    fn cycle(e: &mut Engine, screen: &mut String) -> Vec<EditAction> {
+        let actions = e.on_command(Command::CorrectOrCycleLast);
+        apply(screen, &actions);
+        actions
+    }
+
+    #[test]
+    fn expone_version() {
+        assert!(!VERSION.is_empty());
+    }
+
+    #[test]
+    fn corrige_palabra_univoca_al_cerrar_con_espacio() {
+        let mut e = engine();
+        assert_eq!(
+            type_str(&mut e, "la accion "),
+            vec![Backspace(7), Insert("acción ".into())]
+        );
+    }
+
+    #[test]
+    fn corrige_con_puntuacion_como_delimitador() {
+        let mut e = engine();
+        assert_eq!(
+            type_str(&mut e, "camion,"),
+            vec![Backspace(7), Insert("camión,".into())]
+        );
+    }
+
+    #[test]
+    fn respeta_mayusculas() {
+        let mut e = engine();
+        assert_eq!(
+            type_str(&mut e, "Accion "),
+            vec![Backspace(7), Insert("Acción ".into())]
+        );
+        assert_eq!(
+            type_str(&mut e, "ACCION "),
+            vec![Backspace(7), Insert("ACCIÓN ".into())]
+        );
+    }
+
+    #[test]
+    fn no_toca_ambiguas_correctas_ni_desconocidas() {
+        let mut e = engine();
+        assert!(type_str(&mut e, "esta ").is_empty());
+        assert!(type_str(&mut e, "casa ").is_empty());
+        assert!(type_str(&mut e, "acción ").is_empty());
+        assert!(type_str(&mut e, "zxqwv ").is_empty());
+    }
+
+    #[test]
+    fn no_corrige_sin_delimitador() {
+        let mut e = engine();
+        assert!(type_str(&mut e, "accion").is_empty());
+    }
+
+    #[test]
+    fn retroceso_edita_el_buffer() {
+        let mut e = engine();
+        // "accioo" → retroceso → "accio" + n → "accion"
+        type_str(&mut e, "accioo");
+        e.on_event(InputEvent::Backspace);
+        e.on_event(InputEvent::Char('n'));
+        assert_eq!(
+            e.on_event(InputEvent::Char(' ')),
+            vec![Backspace(7), Insert("acción ".into())]
+        );
+    }
+
+    #[test]
+    fn reset_descarta_la_palabra_en_curso() {
+        let mut e = engine();
+        type_str(&mut e, "acc");
+        e.on_event(InputEvent::Reset);
+        // Tras un clic no sabemos qué hay antes del cursor: solo cuenta lo nuevo.
+        assert!(type_str(&mut e, "ion ").is_empty());
+    }
+
+    #[test]
+    fn varias_palabras_seguidas() {
+        let mut e = engine();
+        assert_eq!(
+            type_str(&mut e, "la informacion "),
+            vec![Backspace(12), Insert("información ".into())]
+        );
+        assert_eq!(
+            type_str(&mut e, "del camion "),
+            vec![Backspace(7), Insert("camión ".into())]
+        );
+    }
+
+    #[test]
+    fn enter_nunca_corrige_y_olvida() {
+        let mut e = engine();
+        assert!(type_str(&mut e, "accion\n").is_empty());
+        // Tras Enter no hay "última palabra" que ciclar.
+        assert!(e.on_command(Command::CorrectOrCycleLast).is_empty());
+    }
+
+    // ---- Ciclado (CorrectOrCycleLast) ----
+
+    #[test]
+    fn cicla_publico_por_todas_las_formas_y_vuelve() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "publico");
+        // Palabra en curso: no hay cola.
+        assert_eq!(
+            cycle(&mut e, &mut screen),
+            vec![Backspace(7), Insert("público".into())]
+        );
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "publicó");
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "publico");
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "público");
+    }
+
+    #[test]
+    fn cicla_la_ultima_palabra_cerrada_con_su_cola() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "el publico, ");
+        assert_eq!(screen, "el publico, "); // `publico` es válida: no se autocorrige
+        // Cola de 2 caracteres (`, `): se borran y reescriben.
+        assert_eq!(
+            cycle(&mut e, &mut screen),
+            vec![Backspace(9), Insert("público, ".into())]
+        );
+        assert_eq!(screen, "el público, ");
+    }
+
+    #[test]
+    fn cicla_una_autocorreccion_hacia_atras_y_adelante() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "accion ");
+        assert_eq!(screen, "acción ");
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "accion "); // primer atajo: deshace la autocorrección
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "acción ");
+    }
+
+    #[test]
+    fn cicla_conservando_mayusculas() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "Esta ");
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "Está ");
+    }
+
+    #[test]
+    fn palabra_desconocida_o_sin_alternativas_no_hace_nada() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "publi");
+        assert!(cycle(&mut e, &mut screen).is_empty());
+        screen_after(&mut e, &mut screen, "co"); // la palabra en curso se conserva
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "público");
+    }
+
+    #[test]
+    fn el_ciclado_expira_con_reset_y_retroceso() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "esta ");
+        e.on_event(InputEvent::Reset);
+        assert!(e.on_command(Command::CorrectOrCycleLast).is_empty());
+
+        // Retroceso sobre la cola y luego sobre la palabra: ya se está editando, no ciclando.
+        screen_after(&mut e, &mut screen, "esta ");
+        e.on_event(InputEvent::Backspace); // borra el espacio → vuelve a ser palabra en curso
+        e.on_event(InputEvent::Backspace); // borra la `a`
+        e.on_event(InputEvent::Backspace);
+        e.on_event(InputEvent::Backspace);
+        e.on_event(InputEvent::Backspace);
+        assert!(e.on_command(Command::CorrectOrCycleLast).is_empty());
+    }
+
+    #[test]
+    fn escribir_tras_el_ciclado_continua_la_palabra() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "publico");
+        cycle(&mut e, &mut screen); // público
+        screen_after(&mut e, &mut screen, "s");
+        assert_eq!(screen, "públicos");
+    }
+
+    #[test]
+    fn retroceso_sobre_la_cola_vuelve_a_editar_la_palabra() {
+        let mut e = cycling_engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "esta ");
+        e.on_event(InputEvent::Backspace); // la app borra el espacio
+        screen.pop();
+        // Ahora `esta` es de nuevo la palabra en curso: el atajo la cambia sin cola.
+        assert_eq!(
+            cycle(&mut e, &mut screen),
+            vec![Backspace(4), Insert("está".into())]
+        );
+        assert_eq!(screen, "está");
+    }
+
+    // ---- Contexto de oración (¿ ... ?) ----
+
+    /// Teclea `text` en un motor nuevo y devuelve el texto final de la pantalla.
+    fn typed(text: &str) -> String {
+        let mut e = engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, text);
+        screen
+    }
+
+    #[test]
+    fn pregunta_corrige_el_interrogativo() {
+        let mut e = engine();
+        assert_eq!(
+            type_str(&mut e, "¿que "),
+            vec![Backspace(4), Insert("qué ".into())]
+        );
+        assert_eq!(typed("¿Que?"), "¿Qué?");
+        assert_eq!(typed("¿QUIEN es?"), "¿QUIÉN es?");
+    }
+
+    #[test]
+    fn pregunta_con_enlace_y_por_que() {
+        assert_eq!(typed("¿por que no?"), "¿por qué no?");
+        assert_eq!(typed("¿de donde vienes?"), "¿de dónde vienes?");
+        assert_eq!(typed("¿porque no vienes?"), "¿por qué no vienes?");
+    }
+
+    #[test]
+    fn pregunta_completa_con_estas() {
+        assert_eq!(typed("¿Como estas?"), "¿Cómo estás?");
+        assert_eq!(typed("¿donde esta?"), "¿dónde está?");
+        // `estas` no cierra la pregunta: no se toca.
+        assert_eq!(typed("¿como estas tu?"), "¿cómo estas tu?");
+    }
+
+    #[test]
+    fn el_diccionario_sigue_corrigiendo_dentro_de_una_pregunta() {
+        assert_eq!(typed("¿que accion "), "¿qué acción ");
+    }
+
+    #[test]
+    fn sin_apertura_o_con_exclamacion_no_se_toca() {
+        assert_eq!(typed("que haces? "), "que haces? ");
+        assert_eq!(typed("¡que te vaya bien! "), "¡que te vaya bien! ");
+        assert_eq!(typed("¿vienes que "), "¿vienes que ");
+    }
+
+    #[test]
+    fn reset_o_borrar_el_signo_olvida_la_pregunta() {
+        let mut e = engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "¿");
+        e.on_event(InputEvent::Reset); // un clic: ya no sabemos qué hay antes
+        screen_after(&mut e, &mut screen, "que ");
+        assert_eq!(screen, "¿que ");
+
+        let mut e = engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "¿");
+        e.on_event(InputEvent::Backspace); // se borró el ¿
+        screen.pop();
+        screen_after(&mut e, &mut screen, "que ");
+        assert_eq!(screen, "que ");
+    }
+
+    #[test]
+    fn el_contexto_se_puede_ciclar_y_deshacer_con_el_atajo() {
+        let mut e = engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "¿que ");
+        assert_eq!(screen, "¿qué ");
+        // La corrección por contexto es una forma más del ciclo: el atajo vuelve a `que`.
+        cycle(&mut e, &mut screen);
+        assert_eq!(screen, "¿que ");
+    }
+
+    // ---- Apertura retroactiva (S4) ----
+
+    fn retro(script: &str) -> String {
+        run(RETRO, script).text()
+    }
+
+    #[test]
+    fn r1_abre_la_pregunta_y_corrige_dentro() {
+        assert_eq!(retro("como estas?"), "¿cómo estás?");
+        assert_eq!(retro("Como estas?"), "¿Cómo estás?");
+        assert_eq!(
+            retro("la informacion es correcta?"),
+            "¿la información es correcta?"
+        );
+    }
+
+    #[test]
+    fn r1_emite_una_sola_reescritura() {
+        let mut e = Engine::with_config(Dictionary::toy_es(), RETRO);
+        type_str(&mut e, "como estas");
+        assert_eq!(
+            e.on_event(InputEvent::Char('?')),
+            vec![Backspace(11), Insert("¿cómo estás?".into())]
+        );
+    }
+
+    #[test]
+    fn r2_solo_reescribe_la_oracion_actual() {
+        assert_eq!(retro("hola. como estas?"), "hola. ¿cómo estás?");
+        assert_eq!(retro("Que? Como estas?"), "¿Qué? ¿Cómo estás?");
+        assert_eq!(retro("Si? Como estas?"), "Si? ¿Cómo estás?");
+        assert_eq!(retro("Me voy. Vienes manana?"), "Me voy. ¿Vienes manana?");
+    }
+
+    #[test]
+    fn r3_con_coma_abre_tras_la_ultima_coma_si_hay_interrogativo() {
+        assert_eq!(retro("hola, como estas?"), "hola, ¿cómo estás?");
+        assert_eq!(retro("que hiciste ayer, Juan?"), "que hiciste ayer, Juan?");
+        assert_eq!(retro("hola, que?"), "hola, ¿qué?");
+        assert_eq!(retro("hola, que bueno!"), "hola, que bueno!"); // con `!` y coma, nada
+    }
+
+    #[test]
+    fn r4_sin_inicio_conocido_no_actua() {
+        assert_eq!(retro("{reset}como estas?"), "como estas?");
+        assert_eq!(retro("ok{enter}como estas?"), "ok\n¿cómo estás?");
+        // La plataforma avisa de que el campo está vacío: la primera frase sí es confiable.
+        assert_eq!(retro("{reset}{start}como estas?"), "¿cómo estás?");
+    }
+
+    #[test]
+    fn r5_falsos_positivos_no_se_tocan() {
+        for text in [
+            "https://x.com/?a=1",
+            "jaja?",
+            "jaja... en serio?",
+            "10:30 vienes?",
+            "dijo \"como estas?",
+            "mira (como estas?",
+            "mail@x.com como estas?",
+            "?",
+            "hola??",
+            "gracias!",
+        ] {
+            assert_eq!(retro(text), text, "no debía tocar {text:?}");
+        }
+        assert_eq!(retro("que?"), "¿qué?"); // un interrogativo suelto sí
+    }
+
+    #[test]
+    fn r6_respeta_lo_ciclado_y_lo_ya_corregido() {
+        let mut e = Engine::with_config(
+            {
+                let mut c = cycling_engine();
+                std::mem::replace(&mut c.dictionary, Dictionary::toy_es())
+            },
+            RETRO,
+        );
+        assert_eq!(
+            sim::run_script(&mut e, "publico{ciclar} dijo eso?").text(),
+            "¿público dijo eso?"
+        );
+    }
+
+    #[test]
+    fn r7_oraciones_con_apertura_o_borradas_a_mano() {
+        assert_eq!(retro("¿que haces? y tu?"), "¿qué haces? y tu?");
+        assert_eq!(retro("hola. {bs}{bs}, como estas?"), "hola, ¿cómo estás?");
+    }
+
+    #[test]
+    fn r8_longitud_y_exclamacion() {
+        let largo = format!("{}como estas?", "palabra ".repeat(25));
+        assert_eq!(retro(&largo), largo);
+        assert_eq!(retro("que bueno!"), "¡que bueno!");
+        // El `¡` nunca corrige tildes de interrogativos.
+        assert_eq!(retro("como estas!"), "¡como estas!");
+    }
+
+    #[test]
+    fn la_apertura_retroactiva_es_opcional() {
+        assert_eq!(
+            run(EngineConfig::default(), "como estas?").text(),
+            "como estas?"
+        );
+    }
+
+    #[test]
+    fn la_reescritura_se_puede_ciclar_y_deshacer() {
+        let mut e = Engine::with_config(Dictionary::toy_es(), RETRO);
+        let screen = sim::run_script(&mut e, "como estas?");
+        let edit = e.last_edit().unwrap();
+        assert_eq!(edit.before, "como estas?");
+        assert_eq!(edit.after, "¿cómo estás?");
+        assert_eq!(screen.text(), "¿cómo estás?");
+    }
+
+    // ---- Autocierre (S4) ----
+
+    fn close(script: &str) -> String {
+        run(CLOSE, script).with_cursor()
+    }
+
+    #[test]
+    fn a1_al_abrir_se_inserta_el_cierre() {
+        assert_eq!(close("¿"), "¿|?");
+        assert_eq!(close("¡"), "¡|!");
+    }
+
+    #[test]
+    fn a2_al_cerrar_se_salta_el_autoinsertado() {
+        assert_eq!(close("¿como estas?"), "¿cómo estás?|");
+        assert_eq!(close("¡que bueno!"), "¡que bueno!|");
+        assert_eq!(close("¿hola?"), "¿hola?|");
+    }
+
+    #[test]
+    fn a3_borrar_el_signo_de_apertura_borra_su_cierre() {
+        assert_eq!(close("¿{bs}"), "|");
+        assert_eq!(close("¿hola{bs}{bs}{bs}{bs}{bs}"), "|");
+        assert_eq!(close("¿ab{bs}"), "¿a|?");
+    }
+
+    #[test]
+    fn a4_sin_contexto_conocido_no_se_autocierra() {
+        assert_eq!(close("{reset}¿"), "¿|");
+        assert_eq!(close("hola¿"), "hola¿|"); // pegado a una letra: ¿duplicaría?
+        assert_eq!(close("{start}¿"), "¿|?");
+    }
+
+    #[test]
+    fn a5_apertura_anidada() {
+        assert_eq!(close("¿¡hola!?"), "¿¡hola!?|");
+    }
+
+    #[test]
+    fn a6_un_cierre_distinto_no_salta() {
+        assert_eq!(close("¿hola!"), "¿hola!|?");
+    }
+
+    #[test]
+    fn a7_reset_y_enter_pierden_la_pista() {
+        assert_eq!(close("¿hola{reset}?"), "¿hola?|?"); // duplicado conocido
+        assert_eq!(close("¿hola{enter}"), "¿hola\n|?");
+    }
+
+    #[test]
+    fn a8_con_ambas_opciones_no_hay_doble_apertura() {
+        assert_eq!(run(BOTH, "¿como estas?").with_cursor(), "¿cómo estás?|");
+        assert_eq!(run(BOTH, "como estas?").text(), "¿cómo estás?");
+    }
+
+    #[test]
+    fn el_autocierre_es_opcional() {
+        assert_eq!(run(EngineConfig::default(), "¿").with_cursor(), "¿|");
+    }
+
+    // ---- Invariante: la línea refleja la pantalla ----
+
+    #[test]
+    fn la_linea_mas_la_palabra_coincide_con_la_pantalla() {
+        let scripts = [
+            "la accion es esta ",
+            "hola, que tal, accion{ciclar} ",
+            "accion {ciclar}{ciclar}",
+            "abc{bs}{bs}x ",
+            "uno dos{bs}{bs}{bs}tres cuatro",
+            "¿que accion? y mas ",
+            "hola. como estas? bien, gracias ",
+            "ok{enter}accion camion ",
+            "   ",
+            "a,b.c;d accion",
+        ];
+        for config in [EngineConfig::default(), RETRO, CLOSE, BOTH] {
+            for script in scripts {
+                let mut e = Engine::with_config(Dictionary::toy_es(), config);
+                let screen = sim::run_script(&mut e, script);
+                let known = format!("{}{}", e.line.render(), e.word);
+                assert!(
+                    screen.before().ends_with(&known),
+                    "{config:?} {script:?}: pantalla {:?} vs motor {known:?}",
+                    screen.before()
+                );
+            }
+        }
+    }
+}

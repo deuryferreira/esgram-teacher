@@ -1,0 +1,36 @@
+# Frases reales: entrada <TAB> pantalla final. Marcadores: {ciclar} atajo, {reset} clic, {bs} retroceso, {enter}.
+# Se ejecutan con el diccionario real + excepciones curadas (crates/engine/tests/frases.rs).
+
+La informacion es muy importante.	La información es muy importante.
+Mi ultimo dia en la oficina	Mi último día en la oficina
+Que pagina es? 	Que página es? 
+¿Que pagina es?	¿Qué página es?
+¿Cuando es la reunion?	¿Cuándo es la reunión?
+¿Donde esta el numero de telefono?	¿Dónde esta el número de teléfono?
+¿Donde esta?	¿Dónde está?
+Ademas, no hay nada mas que decir.	Además, no hay nada mas que decir.
+El publico llego despues.	El publico llego después.
+Tambien necesito la musica y la camara.	También necesito la música y la cámara.
+Esta es mi opinion.	Esta es mi opinión.
+ACCION Y PAGINA 	ACCIÓN Y PÁGINA 
+Mexico y America 	México y América 
+El guion esta listo 	El guion esta listo 
+No se que hacer 	No se que hacer 
+¿Como estas?	¿Cómo estás?
+¿Por que no vienes?	¿Por qué no vienes?
+¡Que bueno! 	¡Que bueno! 
+publico{ciclar}	público
+publico{ciclar}{ciclar}	publicó
+publico{ciclar}{ciclar}{ciclar}	publico
+el publico, {ciclar}	el público, 
+mas{ciclar}	más
+solo{ciclar}	sólo
+papa {ciclar}	papá 
+accion {ciclar}	accion 
+accion {ciclar}{ciclar}	acción 
+accion{enter}Otra accion 	accion{enter}Otra acción 
+acc{reset}ion 	accion 
+¿{reset}que 	¿que 
+¿{bs}que 	que 
+zxqwv{ciclar}	zxqwv
+la accion {ciclar}{ciclar}{ciclar}	la accion 

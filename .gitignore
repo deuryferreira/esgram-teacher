@@ -1,0 +1,7 @@
+/target
+/data/build/
+node_modules/
+app/gen/
+*.pdb
+.idea/
+.vscode/
