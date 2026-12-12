@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+    GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CAPITAL,
 };
 
 use crate::ESGRAM_EXTRA_INFO;
@@ -75,6 +75,8 @@ pub(crate) fn set_pace(ms: u32) {
 /// repiten caracteres cuando reciben ráfagas largas de paquetes Unicode. Sin pausa, todo junto
 /// (no se intercala con otras entradas). `Err` lleva `GetLastError`.
 pub(crate) fn send_inputs(descs: &[InputDesc]) -> Result<(), u32> {
+    let lowered = lower_ascii(descs);
+    let descs = &lowered[..];
     let pace = PACE_MS.load(Ordering::SeqCst);
     if pace == 0 || descs.len() <= 2 {
         return send_batch(descs);
@@ -86,8 +88,8 @@ pub(crate) fn send_inputs(descs: &[InputDesc]) -> Result<(), u32> {
     for (i, d) in descs.iter().enumerate() {
         let is_up = matches!(
             d,
-            InputDesc::Vk { up: true, .. } | InputDesc::Unit { up: true, .. }
-        );
+            InputDesc::Vk { up: true, vk, .. } if *vk != VK_SHIFT
+        ) || matches!(d, InputDesc::Unit { up: true, .. });
         if is_up || i + 1 == descs.len() {
             send_batch(&descs[start..=i])?;
             start = i + 1;
@@ -97,6 +99,69 @@ pub(crate) fn send_inputs(descs: &[InputDesc]) -> Result<(), u32> {
         }
     }
     Ok(())
+}
+
+const VK_SHIFT: u16 = 0xA0;
+
+/// Letras ASCII, dígitos y espacio salen como teclas reales (VK) en vez de paquetes Unicode:
+/// el Bloc de notas resuelve los paquetes en ráfaga con el carácter equivocado (`tttás`).
+/// Los caracteres con tilde y signos siguen siendo paquetes. Respeta Bloq Mayús.
+fn lower_ascii(descs: &[InputDesc]) -> Vec<InputDesc> {
+    // SAFETY: llamada sin punteros.
+    let caps = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
+    let vk = |c: char| InputDesc::Vk {
+        vk: c.to_ascii_uppercase() as u16,
+        scan: 0,
+        extended: false,
+        up: false,
+    };
+    let shift = |up: bool| InputDesc::Vk {
+        vk: VK_SHIFT,
+        scan: 0,
+        extended: false,
+        up,
+    };
+    let mut out = Vec::with_capacity(descs.len() + 8);
+    for d in descs {
+        let InputDesc::Unit { unit, up } = *d else {
+            out.push(*d);
+            continue;
+        };
+        let c = char::from_u32(u32::from(unit)).unwrap_or('\0');
+        if !(c.is_ascii_alphanumeric() || c == ' ') {
+            out.push(*d);
+            continue;
+        }
+        let key = vk(c);
+        let InputDesc::Vk {
+            vk: v,
+            scan,
+            extended,
+            ..
+        } = key
+        else {
+            unreachable!()
+        };
+        let key = InputDesc::Vk {
+            vk: v,
+            scan,
+            extended,
+            up,
+        };
+        let needs_shift = c.is_ascii_alphabetic() && (c.is_ascii_uppercase() != caps);
+        match (needs_shift, up) {
+            (true, false) => {
+                out.push(shift(false));
+                out.push(key);
+            }
+            (true, true) => {
+                out.push(key);
+                out.push(shift(true));
+            }
+            (false, _) => out.push(key),
+        }
+    }
+    out
 }
 
 fn send_batch(descs: &[InputDesc]) -> Result<(), u32> {
@@ -117,5 +182,42 @@ fn send_batch(descs: &[InputDesc]) -> Result<(), u32> {
         Err(unsafe { windows_sys::Win32::Foundation::GetLastError() })
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit(c: char, up: bool) -> InputDesc {
+        InputDesc::Unit { unit: c as u16, up }
+    }
+
+    #[test]
+    fn ascii_pasa_a_teclas_y_la_tilde_sigue_siendo_paquete() {
+        let out = lower_ascii(&[
+            unit('e', false),
+            unit('e', true),
+            unit('ó', false),
+            unit('ó', true),
+        ]);
+        assert!(matches!(
+            out[0],
+            InputDesc::Vk {
+                vk: 0x45,
+                up: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            out[1],
+            InputDesc::Vk {
+                vk: 0x45,
+                up: true,
+                ..
+            }
+        ));
+        assert_eq!(out[2], unit('ó', false));
+        assert_eq!(out[3], unit('ó', true));
     }
 }

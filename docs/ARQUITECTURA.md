@@ -254,6 +254,8 @@ Solo se **registra**; usar las señales para decidir es S12.
 
 Las apps con TSF (el Bloc de notas moderno) pierden o repiten caracteres con ráfagas largas de paquetes Unicode en un solo `SendInput`. Ahora cada pulsación va en su propio `SendInput` con una pausa corta (`[engine] inject_pace_ms`, 6 ms por defecto, 0 = ráfaga, máx. 20) y, antes de inyectar, espera 3× esa pausa a que la app procese la última tecla real. Con la cola atrasada el Bloc de notas resolvía los paquetes Unicode como la última tecla (`corazón corazón nnnnnnn` a la tercera corrección). Verificado en el Bloc de notas: el `nnnnnn` de S7 queda resuelto.
 
+Además, al inyectar, las letras ASCII, los dígitos y el espacio salen como teclas reales (VK, con Shift según Bloq Mayús) y solo tildes y signos como paquetes Unicode: las ráfagas de paquetes en el Bloc de notas daban `¿cómo tttás?`. Verificado con la apertura retroactiva.
+
 ### 8.2 Efecto visual (S11.5)
 
 Capa aparte: ESGRAM corrige inyectando teclas, así que el texto real no se anima; se dibuja una píldora en una ventana superpuesta (`WS_EX_LAYERED | TRANSPARENT | TOPMOST | NOACTIVATE`).
