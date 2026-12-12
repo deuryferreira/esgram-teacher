@@ -1,5 +1,7 @@
 //! API pública del hook de entrada de Windows (solo lectura).
 
+mod apps;
+pub use apps::{OpenApp, open_apps};
 mod caret;
 pub use caret::{ScreenRect, locate as locate_caret};
 mod hook;
@@ -84,6 +86,23 @@ impl Drop for InstanceGuard {
     fn drop(&mut self) {
         // SAFETY: el handle es válido y propio.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// ¿Hay un corrector residente en ejecución? (mira el mutex de `single_instance`, sin tomarlo).
+pub fn is_running() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenMutexW;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let name: Vec<u16> = "Local\\ESGRAM-instancia\0".encode_utf16().collect();
+    // SAFETY: cadena UTF-16 terminada en nul; el handle, si existe, se cierra enseguida.
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, name.as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
     }
 }
 

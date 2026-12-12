@@ -213,7 +213,7 @@ Invalidación del buffer (`InputEvent::Reset`): clic de mouse (hook `WH_MOUSE_LL
 ### 7.4 Exclusiones y campos de contraseña (S9)
 
 - **Ante la duda, excluido.** `EXCLUDED` empieza en `true`, se vuelve a `true` en cada cambio de ventana, de foco de elemento (`EVENT_OBJECT_FOCUS`), clic o Tab, y solo el hilo `uia-worker` lo baja cuando la evaluación vigente (`GEN`) termina bien. Si UI Automation no está disponible, se excluye todo.
-- **El callback del hook no hace COM:** solo atómicos y `unpark`. El hilo auxiliar mira el `.exe` en primer plano (lista `exclusions::ExclusionList`, 14 nombres por defecto: terminales, `mstsc`, gestores de contraseñas), `IUIAutomationElement::CurrentIsPassword` (timeouts de 300 ms; el elemento debe ser del mismo proceso) y el respaldo `ES_PASSWORD` de controles Edit clásicos.
+- **El callback del hook no hace COM:** solo atómicos y `unpark`. El hilo auxiliar mira el `.exe` en primer plano (lista `exclusions::ExclusionList`, 15 nombres por defecto: terminales, `mstsc`, gestores de contraseñas), `IUIAutomationElement::CurrentIsPassword` (timeouts de 300 ms; el elemento debe ser del mismo proceso) y el respaldo `ES_PASSWORD` de controles Edit clásicos.
 - **Excluido:** no se retienen teclas (salvo para no desordenar una ráfaga anterior), el motor solo recibe `Reset` (nunca un carácter), `Ctrl+Shift+Espacio/Retroceso` pasan intactos a la app y solo `Ctrl+Shift+F9` sigue funcionando. `--verbose` no imprime teclas de ventanas excluidas.
 - **Pendiente (S10):** lista configurable en `config.toml`, exclusión por título, UWP (`ApplicationFrameHost.exe`).
 
@@ -224,7 +224,12 @@ Invalidación del buffer (`InputEvent::Reset`): clic de mouse (hook `WH_MOUSE_LL
 - **En caliente:** atajos, exclusiones y `retro_open`/`auto_close`. `autocorrect` solo cuenta al iniciar (el interruptor de la bandeja vale para la sesión). Un cambio de `dictionary` pide reiniciar.
 - **Inicio con Windows:** valor `ESGRAM` en `HKCU\...\Run` con la ruta del exe entre comillas; al desactivar solo se borra si apunta a este exe.
 - **Instancia única** (mutex `Local\ESGRAM-instancia`), salida limpia (`disable_gate`, `Quit`, `join`) y `panic::set_hook` que apaga el gate. **Diccionario:** config → junto al exe → `%APPDATA%\esgram` → `data/build` hacia arriba (desarrollo).
-- **Ventana de ajustes (S15):** Tauri (`app/`, binario `esgram-settings`) será otro proceso que edita `config.toml`; el archivo es el contrato.
+- **Ventana de ajustes (S15):** Tauri (`app/`, binario `esgram-settings`) es otro proceso; el archivo `config.toml` es el contrato y el residente lo recarga solo.
+  - Edición: `platform-win::config_edit` aplica un parche (ruta + valor, lista blanca) con `toml_edit`, conserva comentarios y valida con `config::parse`. Escritura atómica (`.tmp` + renombrar) y control de conflicto por `stamp` (fecha y tamaño). Si el archivo es inválido, la UI queda en solo lectura con «Abrir en el editor», «Reintentar» y «Restaurar de fábrica» (copia `.bak`).
+  - Datos: lo aprendido y las estadísticas se leen/borran con `esgram-store` (se abre por comando y se cierra; el residente se entera por `data_version`, ≤ 30 s). `nombres.txt` se valida con `Names::parse_user`. Las apps abiertas salen de `EnumWindows` (`platform-win::open_apps`). El aviso «no está en ejecución» mira el mutex `Local\ESGRAM-instancia`.
+  - Seguridad: CSP sin `unsafe-inline`, sin plugins `fs`/`shell`/`http`, sin red; la UI nunca pasa rutas (los comandos usan rutas fijas) y no usa `innerHTML`. `esgram-settings.exe` está en las exclusiones de fábrica.
+  - Abrir: menú «Configuración…» de la bandeja (trae al frente la ventana si ya existe; si falta el exe, abre `config.toml`).
+  - Compilar: `cd app; npm install; npx tauri build --no-bundle` (deja `esgram-settings.exe` junto a `esgram.exe`); desarrollo con `npx tauri dev`. El MSI llega en S16.
 
 ## 8. Aprendizaje (sin IA)
 

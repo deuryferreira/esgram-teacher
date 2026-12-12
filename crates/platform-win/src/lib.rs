@@ -5,6 +5,7 @@
 
 pub mod caret_pick;
 pub mod config;
+pub mod config_edit;
 pub mod dead;
 pub mod echo;
 pub mod effect;
@@ -14,6 +15,7 @@ pub mod hotkeys;
 pub mod keys;
 pub mod learn;
 pub mod mods;
+pub mod paths;
 pub mod plan;
 pub mod translate;
 
@@ -24,7 +26,7 @@ pub use ffi::{
     is_excluded, settle, single_instance, start, wake,
 };
 #[cfg(windows)]
-pub use ffi::{ScreenRect, locate_caret};
+pub use ffi::{OpenApp, ScreenRect, is_running, locate_caret, open_apps};
 #[cfg(windows)]
 pub mod runner;
 

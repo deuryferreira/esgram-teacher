@@ -2,21 +2,27 @@
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <title>ESGRAM</title>
-  <style>
-    body { font-family: "Segoe UI", system-ui, sans-serif; margin: 0; display: grid;
-           place-items: center; height: 100vh; background: #f6f7f9; color: #1d2433; }
-    main { text-align: center; }
-    h1 { margin: 0 0 .25rem; font-size: 2rem; }
-    p { margin: .25rem 0; color: #5b6475; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ESGRAM · Configuración</title>
+  <link rel="stylesheet" href="css/app.css" />
 </head>
 <body>
-  <main>
-    <h1>ESGRAM</h1>
-    <p>Corrector ortográfico · español (Latinoamérica)</p>
-    <p id="version">motor: …</p>
-  </main>
-  <script src="main.js"></script>
+  <div class="shell">
+    <nav class="side" aria-label="Secciones">
+      <div class="brand">ESGRAM</div>
+      <a href="#general" data-page="general">General</a>
+      <a href="#atajos" data-page="atajos">Atajos</a>
+      <a href="#exclusiones" data-page="exclusiones">Aplicaciones</a>
+      <a href="#aprendizaje" data-page="aprendizaje">Aprendizaje</a>
+      <a href="#diccionario" data-page="diccionario">Diccionario</a>
+      <a href="#estadisticas" data-page="estadisticas">Estadísticas</a>
+      <a href="#acerca" data-page="acerca">Acerca de</a>
+    </nav>
+    <main id="page" tabindex="-1"></main>
+  </div>
+  <div id="offline" class="banner warn" hidden>ESGRAM no está en ejecución: los cambios se guardan y se aplicarán cuando lo inicies.</div>
+  <div id="banner" class="banner" role="alert" hidden></div>
+  <div id="status" class="status" aria-live="polite"></div>
+  <script type="module" src="js/main.js"></script>
 </body>
 </html>

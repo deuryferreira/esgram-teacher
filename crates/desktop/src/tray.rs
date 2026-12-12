@@ -57,6 +57,7 @@ const ID_QUIT: usize = 4;
 const ID_FORGET: usize = 5;
 const ID_NAMES: usize = 6;
 const ID_RESTART: usize = 7;
+const ID_SETTINGS: usize = 8;
 const ERROR_ICON_SECS: u64 = 5;
 
 struct App {
@@ -278,7 +279,8 @@ fn show_menu(hwnd: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         let auto = wide("Autocorrección");
-        let cfg = wide("Abrir configuración");
+        let settings = wide("Configuración…");
+        let cfg = wide("Editar config.toml…");
         let folder = wide("Abrir carpeta de configuración");
         let forget = wide("Borrar lo aprendido…");
         let names_label = wide("Editar nombres…");
@@ -291,6 +293,7 @@ fn show_menu(hwnd: HWND) {
         };
         AppendMenuW(menu, flags, ID_AUTO, auto.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_CONFIG, cfg.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FOLDER, folder.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_NAMES, names_label.as_ptr());
@@ -314,6 +317,7 @@ fn show_menu(hwnd: HWND) {
         DestroyMenu(menu);
         match cmd as usize {
             ID_AUTO => send(Control::SetAuto(!is_active())),
+            ID_SETTINGS => open_settings(),
             ID_CONFIG => {
                 if let Some(p) = APP.with(|a| a.borrow().as_ref().map(|x| x.config_path.clone())) {
                     open_path(&p);
@@ -361,6 +365,42 @@ fn forget_learned(hwnd: HWND) {
     {
         handle.clear();
         balloon(hwnd, "ESGRAM", "Se borró lo aprendido.", false);
+    }
+}
+
+/// Título de la ventana de ajustes (el mismo de `app/tauri.conf.json`).
+const SETTINGS_TITLE: &str = "ESGRAM · Configuración";
+
+/// Abre la ventana de ajustes: si ya existe la trae al frente; si no, lanza `esgram-settings.exe`
+/// (junto a este ejecutable). Sin él, abre `config.toml` en el editor como antes.
+fn open_settings() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SW_RESTORE, ShowWindow,
+    };
+    let title = wide(SETTINGS_TITLE);
+    // SAFETY: cadena UTF-16 terminada en nul; el HWND devuelto se usa al momento.
+    unsafe {
+        let existing = FindWindowW(null(), title.as_ptr());
+        if !existing.is_null() {
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            }
+            SetForegroundWindow(existing);
+            return;
+        }
+    }
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("esgram-settings.exe")));
+    match exe {
+        Some(p) if p.is_file() => {
+            let _ = std::process::Command::new(p).spawn();
+        }
+        _ => {
+            if let Some(p) = APP.with(|a| a.borrow().as_ref().map(|x| x.config_path.clone())) {
+                open_path(&p);
+            }
+        }
     }
 }
 

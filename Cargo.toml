@@ -13,6 +13,7 @@ authors = ["Deury Ferreira"]
 esgram-engine = { path = "crates/engine" }
 esgram-dictionary = { path = "crates/dictionary" }
 esgram-store = { path = "crates/store" }
+esgram-platform-win = { path = "crates/platform-win" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

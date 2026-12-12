@@ -11,6 +11,7 @@ esgram-store.workspace = true
 esgram-dictionary.workspace = true
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+toml_edit = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

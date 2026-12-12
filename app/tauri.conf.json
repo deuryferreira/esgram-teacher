@@ -10,14 +10,16 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "ESGRAM",
-        "width": 480,
-        "height": 360,
+        "title": "ESGRAM · Configuración",
+        "width": 820,
+        "height": 600,
+        "minWidth": 640,
+        "minHeight": 480,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'"
     }
   },
   "bundle": {

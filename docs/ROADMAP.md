@@ -120,8 +120,12 @@ _Hecho (falta verificación manual): ver ARQUITECTURA §8.5. `[typos] mode`: off
 
 ## Fase 4 — Configuración y pulido
 
-### ⬜ S15 · Ventana de configuración
-- UI en Tauri 2 (ya decidido en S0). Atajos, exclusiones (selector de apps abiertas), diccionario personal, estadísticas.
+### 🟨 S15 · Ventana de configuración (Tauri 2)
+El contrato es `config.toml`: la ventana (`esgram-settings.exe`, otro proceso) lo edita con `toml_edit` conservando comentarios; el residente lo recarga solo.
+- ✅ **S15a · Base + General:** `platform-win::config_edit` (parche con lista blanca, validado con `config::parse`, 7 tests), escritura atómica y control de conflicto por `stamp`, comandos `get_state/save/reset_defaults`, UI sin framework (CSP estricta), página General y Acerca de, menú «Configuración…» en la bandeja, `esgram-settings.exe` excluido por defecto. Falta probar dentro de Tauri real (`cd app; npx tauri dev`).
+- ✅ **S15b · Atajos + Aplicaciones excluidas** (selector de apps abiertas con `EnumWindows`, grabador de atajos, interruptores de las de fábrica).
+- ✅ **S15c · Aprendizaje y privacidad + Diccionario personal** (`nombres.txt`, lo aprendido con «Olvidar» y «Borrar todo»).
+- ✅ **S15d · Estadísticas**, aviso «ESGRAM no está en ejecución», documentación de build.
 
 ### ⬜ S16 · Feedback visual e instalador
 - Indicador discreto de corrección (toast/overlay), instalador MSI, firma de código (evaluar).

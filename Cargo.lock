@@ -937,10 +937,15 @@ dependencies = [
 name = "esgram-app"
 version = "0.1.0"
 dependencies = [
+ "esgram-dictionary",
  "esgram-engine",
+ "esgram-platform-win",
+ "esgram-store",
  "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -1001,6 +1006,7 @@ dependencies = [
  "esgram-store",
  "serde",
  "toml 0.8.23",
+ "toml_edit 0.22.27",
  "windows",
  "windows-sys 0.61.2",
 ]

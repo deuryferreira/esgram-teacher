@@ -19,7 +19,14 @@ const DEFAULTS: &[&str] = &[
     "keepassxc.exe",
     "1password.exe",
     "bitwarden.exe",
+    // La ventana de ajustes: corregir lo que se escribe en el editor de nombres lo dañaría.
+    "esgram-settings.exe",
 ];
+
+/// Las exclusiones de fábrica, en el orden de la lista (para mostrarlas en la ventana de ajustes).
+pub fn default_names() -> &'static [&'static str] {
+    DEFAULTS
+}
 
 /// Nombre de ejecutable en minúsculas y sin ruta; añade `.exe` si no tiene extensión.
 pub fn normalize(exe: &str) -> Option<String> {
@@ -128,7 +135,8 @@ mod tests {
     #[test]
     fn la_lista_por_defecto_coincide_sin_subcadenas() {
         let l = ExclusionList::defaults();
-        assert_eq!(l.len(), 14);
+        assert_eq!(l.len(), default_names().len());
+        assert!(l.matches("esgram-settings.exe"));
         assert!(l.matches("WindowsTerminal.exe"));
         assert!(l.matches(r"C:\Windows\System32\cmd.exe"));
         assert!(!l.matches("xcmd.exe"));
