@@ -25,6 +25,8 @@ pub enum Origin {
     Context,
     /// El usuario la cambió con el atajo de ciclado: nunca se vuelve a tocar.
     Cycled,
+    /// El usuario deshizo una corrección: nada automático la vuelve a tocar (el atajo sí).
+    Undone,
 }
 
 /// Un segmento de la línea.

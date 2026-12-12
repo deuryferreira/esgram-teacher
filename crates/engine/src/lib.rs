@@ -43,6 +43,8 @@ pub enum InputEvent {
 pub enum Command {
     /// Cambia la última palabra por la siguiente forma válida; al agotarlas vuelve a la escrita.
     CorrectOrCycleLast,
+    /// Deshace la última edición del motor, si fue la acción inmediatamente anterior.
+    UndoLast,
 }
 
 /// Edición que la plataforma debe aplicar sobre la aplicación en primer plano.
@@ -74,6 +76,22 @@ pub struct Edit {
     pub after: String,
 }
 
+/// Cómo se deshace la última edición.
+#[derive(Debug, Clone)]
+enum UndoKind {
+    /// Se reescribió texto: `line` es la línea que queda tras deshacer. `by_backspace`: un
+    /// Retroceso inmediato también la deshace.
+    Rewrite { line: Line, by_backspace: bool },
+    /// Se insertó el cierre `?`/`!` a la derecha del cursor: se borra con Supr.
+    AutoClose,
+}
+
+#[derive(Debug, Clone)]
+struct Undo {
+    edit: Edit,
+    kind: UndoKind,
+}
+
 /// Cierre autoinsertado que sigue a la derecha del cursor.
 #[derive(Debug, Clone, Copy)]
 struct Pending {
@@ -92,7 +110,12 @@ pub struct Engine {
     sentence: Sentence,
     /// Pila de cierres autoinsertados (siempre a la derecha del cursor).
     ahead: Vec<Pending>,
-    last_edit: Option<Edit>,
+    /// Se descarta con la siguiente tecla o comando: solo hay un nivel de deshacer.
+    undo: Option<Undo>,
+    /// Palabra deshecha que el usuario retomó: si se cierra igual, no se vuelve a corregir.
+    protected: Option<String>,
+    /// `false`: no se corrige nada solo (la `Line` sigue la pantalla y los comandos funcionan).
+    auto: bool,
 }
 
 impl Engine {
@@ -108,28 +131,49 @@ impl Engine {
             line: Line::default(),
             sentence: Sentence::default(),
             ahead: Vec::new(),
-            last_edit: None,
+            undo: None,
+            protected: None,
+            auto: true,
         }
+    }
+
+    /// Activa o desactiva la autocorrección. Los comandos explícitos siguen funcionando.
+    pub fn set_auto(&mut self, on: bool) {
+        self.auto = on;
+        self.ahead.clear();
+        self.undo = None;
     }
 
     /// Cambia las opciones. Los cierres pendientes se olvidan.
     pub fn set_config(&mut self, config: EngineConfig) {
         self.config = config;
         self.ahead.clear();
+        self.undo = None;
     }
 
     /// Última edición que hizo el motor, hasta que llegue otra tecla.
     pub fn last_edit(&self) -> Option<&Edit> {
-        self.last_edit.as_ref()
+        self.undo.as_ref().map(|u| &u.edit)
     }
 
     /// Procesa un evento y devuelve las ediciones a aplicar (vacío = nada que hacer).
     pub fn on_event(&mut self, event: InputEvent) -> Vec<EditAction> {
-        self.last_edit = None;
+        let undo = self.undo.take();
         match event {
             InputEvent::Reset => self.forget(false),
             InputEvent::ResetAtStart => self.forget(true),
-            InputEvent::Backspace => self.backspace(),
+            InputEvent::Backspace => match undo {
+                Some(
+                    u @ Undo {
+                        kind:
+                            UndoKind::Rewrite {
+                                by_backspace: true, ..
+                            },
+                        ..
+                    },
+                ) => self.undo_by_backspace(u),
+                _ => self.backspace(),
+            },
             InputEvent::Char(c) if is_word_char(c) => {
                 if self.word.is_empty() {
                     self.resume_adjacent_word();
@@ -143,15 +187,17 @@ impl Engine {
 
     /// Ejecuta un comando de usuario y devuelve las ediciones a aplicar.
     pub fn on_command(&mut self, command: Command) -> Vec<EditAction> {
-        self.last_edit = None;
+        let undo = self.undo.take();
         match command {
             Command::CorrectOrCycleLast => self.cycle_last(),
+            Command::UndoLast => self.undo_last(undo),
         }
     }
 
     /// Olvida el texto conocido. `reliable`: lo que venga empieza en un límite conocido.
     fn forget(&mut self, reliable: bool) -> Vec<EditAction> {
         self.word.clear();
+        self.protected = None;
         self.line.clear(reliable);
         self.sentence.reset();
         self.ahead.clear();
@@ -168,6 +214,9 @@ impl Engine {
             return self.bare_delimiter(delimiter);
         }
 
+        // Una palabra deshecha y retomada tal cual no se vuelve a corregir.
+        let protected = self.protected.take().is_some_and(|p| p == typed);
+
         // El contexto de oración (`¿que`) manda sobre el diccionario.
         let fixed = match self.sentence.fix_word(&typed, delimiter) {
             Some(fixed) => Some((fixed, Origin::Context)),
@@ -176,15 +225,19 @@ impl Engine {
                 Lookup::Ambiguous | Lookup::Correct | Lookup::Unknown => None,
             },
         };
+        let fixed = if protected || !self.auto { None } else { fixed };
 
         let skips_closer = self.takes_closer(delimiter);
         if !skips_closer
+            && !protected
+            && self.auto
             && let Some(actions) = self.try_retro_open(&typed, fixed.as_ref(), delimiter)
         {
             return actions;
         }
 
         self.sentence.on_delimiter(delimiter);
+        let mut edit = None;
         let (shown, origin, mut actions) = match fixed {
             Some((fixed, origin)) => {
                 let to_delete = typed.chars().count() + 1; // palabra + delimitador
@@ -192,13 +245,20 @@ impl Engine {
                     EditAction::Backspace(to_delete),
                     EditAction::Insert(format!("{fixed}{delimiter}")),
                 ];
-                self.last_edit = Some(Edit {
+                edit = Some(Edit {
                     before: format!("{typed}{delimiter}"),
                     after: format!("{fixed}{delimiter}"),
                 });
                 (fixed, origin, actions)
             }
-            None => (typed.clone(), Origin::Typed, Vec::new()),
+            None => {
+                let origin = if protected {
+                    Origin::Undone
+                } else {
+                    Origin::Typed
+                };
+                (typed.clone(), origin, Vec::new())
+            }
         };
         if skips_closer {
             // El `?` autoinsertado sigue a la derecha del cursor: se borra en vez de duplicarlo.
@@ -207,8 +267,95 @@ impl Engine {
         }
         self.line.push_word(typed, shown, origin);
         self.line.push_punct(delimiter);
+        if let Some(edit) = edit {
+            self.undo = Some(Undo {
+                edit,
+                kind: UndoKind::Rewrite {
+                    line: self.line_with_last_word_undone(),
+                    by_backspace: true,
+                },
+            });
+        }
         self.drop_stale_closers();
         actions
+    }
+
+    /// Copia de la línea con la última palabra tal como la escribió el usuario (para deshacer).
+    fn line_with_last_word_undone(&self) -> Line {
+        let mut line = self.line.clone();
+        if let Some(i) = line.last_word_index()
+            && let Seg::Word { typed, .. } = line.segs[i].clone()
+        {
+            line.segs[i] = Seg::Word {
+                shown: typed.clone(),
+                typed,
+                origin: Origin::Undone,
+            };
+        }
+        line
+    }
+
+    /// Deshace la última edición con el comando explícito.
+    fn undo_last(&mut self, undo: Option<Undo>) -> Vec<EditAction> {
+        let Some(Undo { edit, kind }) = undo else {
+            return Vec::new();
+        };
+        match kind {
+            UndoKind::Rewrite { line, .. } => {
+                self.word.clear();
+                self.protected = None;
+                self.line = line;
+                if !self.ahead.is_empty() {
+                    self.ahead.clear();
+                }
+                vec![
+                    EditAction::Backspace(edit.after.chars().count()),
+                    EditAction::Insert(edit.before),
+                ]
+            }
+            UndoKind::AutoClose => {
+                let at = self.line.segs.len().wrapping_sub(1);
+                if self.ahead.last().is_some_and(|p| p.opener_seg == at) {
+                    self.ahead.pop();
+                    vec![EditAction::Delete(1)]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+    }
+
+    /// Retroceso justo tras una corrección: el Retroceso del usuario ya se llevó el delimitador,
+    /// así que se restaura lo escrito *sin* él y el cursor queda pegado a la palabra.
+    fn undo_by_backspace(&mut self, undo: Undo) -> Vec<EditAction> {
+        let Undo {
+            edit,
+            kind: UndoKind::Rewrite { line, .. },
+        } = undo
+        else {
+            return self.backspace();
+        };
+        let (Some(b), Some(a)) = (edit.before.chars().last(), edit.after.chars().last()) else {
+            return self.forget(false);
+        };
+        self.word.clear();
+        self.protected = None;
+        self.line = line;
+        if b != a || self.line.pop_punct() != Some(b) {
+            return self.forget(false);
+        }
+        if matches!(b, '¿' | '¡') {
+            self.sentence.reset();
+        }
+        let before: String = {
+            let mut c = edit.before.chars();
+            c.next_back();
+            c.collect()
+        };
+        vec![
+            EditAction::Backspace(edit.after.chars().count() - 1),
+            EditAction::Insert(before),
+        ]
     }
 
     /// Delimitador sin palabra delante (`", "`, `¿`, `?` tras otro signo...).
@@ -235,6 +382,7 @@ impl Engine {
 
         if let Some(closer) = closer
             && self.config.auto_close
+            && self.auto
             && prev_is_known_non_letter
         {
             self.ahead.push(Pending {
@@ -243,9 +391,12 @@ impl Engine {
             });
             actions.push(EditAction::Insert(closer.to_string()));
             actions.push(EditAction::CursorLeft(1));
-            self.last_edit = Some(Edit {
-                before: String::new(),
-                after: closer.to_string(),
+            self.undo = Some(Undo {
+                edit: Edit {
+                    before: String::new(),
+                    after: closer.to_string(),
+                },
+                kind: UndoKind::AutoClose,
             });
         }
         self.drop_stale_closers();
@@ -268,6 +419,9 @@ impl Engine {
     fn backspace(&mut self) -> Vec<EditAction> {
         if !self.word.is_empty() {
             self.word.pop();
+            if self.word.is_empty() {
+                self.protected = None;
+            }
             return Vec::new();
         }
         match self.line.segs.last() {
@@ -293,6 +447,9 @@ impl Engine {
                 // Cursor pegado a una palabra (p. ej. tras ciclarla en curso): se come una letra.
                 self.resume_adjacent_word();
                 self.word.pop();
+                if self.word.is_empty() {
+                    self.protected = None;
+                }
                 Vec::new()
             }
             None => {
@@ -308,7 +465,17 @@ impl Engine {
     /// Si el cursor está pegado a la última palabra, vuelve a editarla como palabra en curso:
     /// así `casa` + Retroceso + `s` da `casas`.
     fn resume_adjacent_word(&mut self) {
+        let undone = matches!(
+            self.line.segs.last(),
+            Some(Seg::Word {
+                origin: Origin::Undone,
+                ..
+            })
+        );
         if let Some(shown) = self.line.take_trailing_word() {
+            if undone {
+                self.protected = Some(shown.clone());
+            }
             self.word = shown;
         }
     }
@@ -317,6 +484,7 @@ impl Engine {
     fn cycle_last(&mut self) -> Vec<EditAction> {
         // Palabra aún en curso: se trata como la última, sin cola.
         let in_progress = !self.word.is_empty();
+        self.protected = None;
         if in_progress {
             let typed = std::mem::take(&mut self.word);
             self.line.push_word(typed.clone(), typed, Origin::Typed);
@@ -349,9 +517,17 @@ impl Engine {
             EditAction::Backspace(to_delete),
             EditAction::Insert(format!("{next}{trailer}")),
         ];
-        self.last_edit = Some(Edit {
+        let edit = Edit {
             before: format!("{shown}{trailer}"),
             after: format!("{next}{trailer}"),
+        };
+        let previous = self.line.clone();
+        self.undo = Some(Undo {
+            edit,
+            kind: UndoKind::Rewrite {
+                line: previous,
+                by_backspace: false,
+            },
         });
         self.line.segs[index] = Seg::Word {
             typed,
@@ -443,7 +619,7 @@ impl Engine {
                         _ => delimiter,
                     };
                     // Lo que el usuario eligió con el atajo no se vuelve a tocar.
-                    let context_fix = if *origin == Origin::Cycled {
+                    let context_fix = if matches!(origin, Origin::Cycled | Origin::Undone) {
                         None
                     } else {
                         sentence.fix_word(typed, next)
@@ -485,6 +661,9 @@ impl Engine {
             EditAction::Insert(after.clone()),
         ];
 
+        let mut previous = self.line.clone();
+        previous.push_word(typed.to_string(), typed.to_string(), Origin::Undone);
+        previous.push_punct(delimiter);
         self.line.segs.truncate(open_at);
         self.line.push_punct(opener); // el signo recién escrito también forma parte de la línea
         self.line.segs.extend(rewritten);
@@ -492,7 +671,13 @@ impl Engine {
             .push_word(typed.to_string(), pending_shown, pending_origin);
         self.line.push_punct(delimiter);
         self.sentence.on_delimiter(delimiter); // el cierre termina la oración
-        self.last_edit = Some(Edit { before, after });
+        self.undo = Some(Undo {
+            edit: Edit { before, after },
+            kind: UndoKind::Rewrite {
+                line: previous,
+                by_backspace: true,
+            },
+        });
         self.drop_stale_closers();
         Some(actions)
     }
@@ -596,6 +781,21 @@ mod tests {
         let actions = e.on_command(Command::CorrectOrCycleLast);
         apply(screen, &actions);
         actions
+    }
+
+    #[test]
+    fn sin_autocorreccion_no_toca_nada_pero_el_comando_funciona() {
+        let mut e = engine();
+        e.set_auto(false);
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "la accion ");
+        assert_eq!(screen, "la accion ");
+        assert!(!cycle(&mut e, &mut screen).is_empty());
+        assert_eq!(screen, "la acción ");
+        e.set_auto(true);
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "la accion ");
+        assert_eq!(screen, "la acción ");
     }
 
     #[test]
@@ -1070,6 +1270,14 @@ mod tests {
             "ok{enter}accion camion ",
             "   ",
             "a,b.c;d accion",
+            "accion {bs}",
+            "accion {bs} camion ",
+            "accion {deshacer}x ",
+            "¿que {bs}?",
+            "como estas?{bs}",
+            "como estas?{deshacer} y ",
+            "¿{deshacer}hola",
+            "accion {bs}{bs}n ",
         ];
         for config in [EngineConfig::default(), RETRO, CLOSE, BOTH] {
             for script in scripts {
@@ -1083,5 +1291,114 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ---- Deshacer (S5) ----
+
+    fn cyc(script: &str) -> sim::Screen {
+        let mut e = cycling_engine();
+        sim::run_script(&mut e, script)
+    }
+
+    fn off(script: &str) -> String {
+        run(EngineConfig::default(), script).text()
+    }
+
+    #[test]
+    fn u1_deshacer_restaura_lo_escrito() {
+        let mut e = Engine::new(Dictionary::toy_es());
+        type_str(&mut e, "accion");
+        e.on_event(InputEvent::Char(' '));
+        assert!(e.last_edit().is_some());
+        assert_eq!(
+            e.on_command(Command::UndoLast),
+            vec![Backspace(7), Insert("accion ".into())]
+        );
+        assert!(e.last_edit().is_none());
+    }
+
+    #[test]
+    fn u2_u3_lo_deshecho_no_se_vuelve_a_corregir() {
+        assert_eq!(off("accion {deshacer} camion "), "accion  camión ");
+        assert_eq!(off("¿que {deshacer}"), "¿que ");
+    }
+
+    #[test]
+    fn u4_u5_deshacer_la_apertura_retroactiva() {
+        assert_eq!(run(RETRO, "como estas?{deshacer}").text(), "como estas?");
+        assert_eq!(
+            run(RETRO, "como estas?{deshacer} y?").text(),
+            "como estas? y?"
+        );
+    }
+
+    #[test]
+    fn u6_u7_deshacer_el_autocierre() {
+        assert_eq!(run(CLOSE, "¿{deshacer}").with_cursor(), "¿|");
+        assert_eq!(run(CLOSE, "¿{deshacer}hola?").with_cursor(), "¿hola?|");
+        assert_eq!(run(CLOSE, "¿accion?{deshacer}").with_cursor(), "¿accion?|");
+    }
+
+    #[test]
+    fn u8_deshacer_el_ciclado() {
+        assert_eq!(cyc("publico{ciclar}{deshacer}").text(), "publico");
+        assert_eq!(
+            cyc("publico, {ciclar}{ciclar}{deshacer}").text(),
+            "público, "
+        );
+    }
+
+    #[test]
+    fn u9_u10_sin_nada_que_deshacer() {
+        assert_eq!(off("{deshacer}"), "");
+        assert_eq!(off("hola {deshacer}"), "hola ");
+        assert_eq!(off("accion x{deshacer}"), "acción x");
+        assert_eq!(off("accion {deshacer}{deshacer}"), "accion ");
+    }
+
+    #[test]
+    fn u11_el_atajo_puede_volver_a_aplicar_lo_deshecho() {
+        assert_eq!(cyc("accion {deshacer}{ciclar}").text(), "acción ");
+    }
+
+    #[test]
+    fn b1_b2_retroceso_inmediato_deshace_la_correccion() {
+        let mut e = Engine::new(Dictionary::toy_es());
+        type_str(&mut e, "accion");
+        e.on_event(InputEvent::Char(' '));
+        assert_eq!(
+            e.on_event(InputEvent::Backspace),
+            vec![Backspace(6), Insert("accion".into())]
+        );
+        assert_eq!(off("accion {bs}"), "accion");
+        assert_eq!(off("accion {bs} "), "accion ");
+    }
+
+    #[test]
+    fn b3_b4_la_palabra_retomada_sigue_protegida_solo_si_es_igual() {
+        assert_eq!(off("accion {bs}{bs}n "), "accion ");
+        assert_eq!(off("accion {bs}{bs}{bs}{bs}{bs}{bs}{bs}camion "), "camión ");
+    }
+
+    #[test]
+    fn b5_b6_b7_otros_delimitadores_y_contexto() {
+        assert_eq!(off("accion,{bs}"), "accion");
+        assert_eq!(off("¿que {bs}"), "¿que");
+        assert_eq!(off("¿que {bs}?"), "¿que?");
+        assert_eq!(run(RETRO, "como estas?{bs}").text(), "como estas");
+        assert_eq!(run(BOTH, "como estas?{bs}?").text(), "como estas?");
+    }
+
+    #[test]
+    fn b8_b9_autocierre_no_cambia() {
+        assert_eq!(run(CLOSE, "¿accion?{bs}").with_cursor(), "¿accion|");
+        assert_eq!(run(CLOSE, "¿{bs}").with_cursor(), "|");
+    }
+
+    #[test]
+    fn b10_b11_b12_el_retroceso_normal_sigue_igual() {
+        assert_eq!(cyc("publico {ciclar}{bs}").text(), "público");
+        assert_eq!(off("accion {bs}{bs}"), "accio");
+        assert_eq!(off("accion x{bs}{bs}"), "acción");
     }
 }

@@ -82,6 +82,9 @@ pub fn run_script(engine: &mut Engine, input: &str) -> Screen {
         if let Some(after) = rest.strip_prefix("{ciclar}") {
             screen.apply(&engine.on_command(Command::CorrectOrCycleLast));
             rest = after;
+        } else if let Some(after) = rest.strip_prefix("{deshacer}") {
+            screen.apply(&engine.on_command(Command::UndoLast));
+            rest = after;
         } else if let Some(after) = rest.strip_prefix("{reset}") {
             screen.apply(&engine.on_event(InputEvent::Reset));
             rest = after;
