@@ -5,9 +5,10 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use esgram_platform_win::caret_pick::CaretCache;
 use esgram_platform_win::config::EffectsCfg;
-use esgram_platform_win::effect::{Effect, FxKind};
-use esgram_platform_win::{caret_rect, is_excluded};
+use esgram_platform_win::effect::{Effect, FxKind, clock_ms, last_typed_ms};
+use esgram_platform_win::{is_excluded, locate_caret};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
@@ -20,10 +21,10 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow,
-    ULW_ALPHA, UpdateLayeredWindow, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_QUIT, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::FxMsg;
@@ -131,6 +132,14 @@ struct Active {
     timeline: Timeline,
     pos: (i32, i32),
     start: Instant,
+    /// Ventana en primer plano al crearse (para reutilizar la posición en ráfagas).
+    fg: isize,
+    /// Correcciones seguidas que resume esta píldora.
+    count: u32,
+    /// `clock_ms` al crearse: una pulsación posterior la hace salir antes.
+    born_ms: u64,
+    dismissed: bool,
+    scale: f32,
 }
 
 impl Active {
@@ -168,36 +177,55 @@ fn user_busy() -> bool {
     hr >= 0 && matches!(state, 2..=4) // QUNS_BUSY, D3D a pantalla completa, presentación
 }
 
-fn cursor_rect() -> [i32; 4] {
-    let mut p = POINT { x: 0, y: 0 };
-    // SAFETY: puntero a variable local.
-    unsafe { GetCursorPos(&mut p) };
-    [p.x, p.y, p.x + 1, p.y + 18]
-}
-
-/// Prepara un efecto: lee preferencias, ancla al cursor y construye el sprite.
-fn prepare(effect: &Effect, cfg: &EffectsCfg, previous: Option<&Active>) -> Option<Active> {
-    std::thread::sleep(CARET_SETTLE);
+/// Prepara un efecto: lee preferencias, ancla al cursor y construye el sprite. `shows`: cuántos
+/// efectos llegaron juntos (cada uno cuenta como una corrección).
+fn prepare(
+    effect: &Effect,
+    cfg: &EffectsCfg,
+    previous: Option<&Active>,
+    cache: &mut CaretCache,
+    shows: u32,
+) -> Option<Active> {
     let ignore = IGNORE_EXCLUSION.load(std::sync::atomic::Ordering::Relaxed);
     if (!ignore && is_excluded()) || user_busy() {
         return None;
     }
-    let caret = caret_rect(CARET_TIMEOUT).unwrap_or_else(cursor_rect);
-    let (work, scale) = monitor_at(POINT {
-        x: caret[0],
-        y: caret[1],
-    });
+    let undo = effect.kind == FxKind::Undo;
+    // SAFETY: llamada sin argumentos.
+    let fg = unsafe { GetForegroundWindow() } as isize;
+    // Un efecto sobre otro ya visible en la misma ventana: no se vuelve a buscar el cursor (ni
+    // se bloquea el hilo); la píldora se queda donde está.
+    let reuse =
+        previous.filter(|p| p.fg == fg && p.timeline.retarget(p.now_ms(), undo).skips_entry());
     let pal = theme::pick(
         theme::system_light(),
         theme::high_contrast(),
         cfg.style,
         effect.kind,
     );
-    let sprite = build(effect, &pal, scale);
-    let gap = (6.0 * scale).round() as i32;
-    let pos = place(caret, sprite.pill, sprite.margin, gap, work);
+    let count = reuse.map_or(0, |p| p.count) + shows.max(1);
+    let (pos, scale_for_sprite) = match reuse {
+        Some(p) => (p.pos, None),
+        None => {
+            std::thread::sleep(CARET_SETTLE);
+            let (caret, _source) = locate_caret(CARET_TIMEOUT, false, cache, clock_ms());
+            let (work, scale) = monitor_at(POINT {
+                x: caret[0],
+                y: caret[1],
+            });
+            (
+                place_for(caret, work, scale, effect, &pal, count),
+                Some(scale),
+            )
+        }
+    };
+    let scale = match (scale_for_sprite, reuse) {
+        (Some(s), _) => s,
+        (None, Some(p)) => p.scale,
+        (None, None) => 1.0,
+    };
+    let sprite = build(effect, &pal, scale, count);
     let surface = Surface::new(sprite.canvas.w as i32, sprite.canvas.h as i32)?;
-    let undo = effect.kind == FxKind::Undo;
     let reduced = theme::motion_reduced();
     let start = Instant::now();
     let timeline = match previous {
@@ -211,7 +239,26 @@ fn prepare(effect: &Effect, cfg: &EffectsCfg, previous: Option<&Active>) -> Opti
         timeline,
         pos,
         start,
+        fg,
+        count,
+        born_ms: clock_ms(),
+        dismissed: false,
+        scale,
     })
+}
+
+/// Esquina de la ventana del efecto para un cursor y un monitor dados.
+fn place_for(
+    caret: [i32; 4],
+    work: [i32; 4],
+    scale: f32,
+    effect: &Effect,
+    pal: &theme::Palette,
+    count: u32,
+) -> (i32, i32) {
+    let sprite = build(effect, pal, scale, count);
+    let gap = (6.0 * scale).round() as i32;
+    place(caret, sprite.pill, sprite.margin, gap, work)
 }
 
 fn paint(hwnd: HWND, a: &Active) -> bool {
@@ -277,6 +324,7 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
 
     let mut active: Option<Active> = None;
     let mut visible = false;
+    let mut cache = CaretCache::default();
     'main: loop {
         // SAFETY: bucle de mensajes estándar con una estructura local.
         unsafe {
@@ -296,9 +344,13 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
         }
 
         let mut latest: Option<Effect> = None;
+        let mut shows = 0u32;
         loop {
             match rx.try_recv() {
-                Ok(FxMsg::Show(e)) => latest = Some(e),
+                Ok(FxMsg::Show(e)) => {
+                    latest = Some(e);
+                    shows += 1;
+                }
                 Ok(FxMsg::Config(c)) => cfg = c,
                 Ok(FxMsg::Quit) | Err(TryRecvError::Disconnected) => break 'main,
                 Err(TryRecvError::Empty) => break,
@@ -307,7 +359,7 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
         if let Some(effect) = latest
             && cfg.enabled
         {
-            match prepare(&effect, &cfg, active.as_ref()) {
+            match prepare(&effect, &cfg, active.as_ref(), &mut cache, shows) {
                 Some(next) => {
                     active = Some(next);
                     if !visible {
@@ -320,6 +372,13 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
             }
         }
 
+        if let Some(a) = active.as_mut()
+            && !a.dismissed
+            && last_typed_ms() > a.born_ms
+        {
+            a.timeline = a.timeline.dismiss(a.now_ms());
+            a.dismissed = true;
+        }
         if let Some(a) = active.as_ref() {
             if !paint(hwnd, a) {
                 active = None;

@@ -1,7 +1,7 @@
 //! API pública del hook de entrada de Windows (solo lectura).
 
 mod caret;
-pub use caret::{ScreenRect, caret_rect};
+pub use caret::{ScreenRect, locate as locate_caret};
 mod hook;
 mod inject;
 mod uia;

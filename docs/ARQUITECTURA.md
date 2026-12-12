@@ -286,3 +286,10 @@ Capa aparte: ESGRAM corrige inyectando teclas, así que el texto real no se anim
 | Juegos con anti-cheat | Exclusión por defecto en pantalla completa (opcional) y lista de exclusión. |
 | Latencia perceptible al escribir | El callback del hook solo encola; presupuesto < 1 ms por tecla; benchmarks en el Slice 2. |
 | Corrección en apps que ya corrigen (Word) | Exclusión sugerida en el primer arranque. |
+
+
+**Mejoras de S11.5 (posición, salida y contador).**
+- *Posición*: `caret_pick` (puro) valida cada rectángulo (tamaño, ≠ origen, dentro del marco de la ventana en primer plano y del monitor), guarda el último bueno por ventana (8 entradas, 4 s) y, si nada sirve, ancla a la ventana (el ratón solo si está sobre ella). Fuentes en orden barato → caro: cursor clásico, MSAA `OBJID_CARET` y UIA (rango vacío ⇒ borde derecho del carácter anterior; selección como último recurso), las dos últimas en el hilo `esgram-caret` con plazo y un flag «ocupado». `esgram-fx-demo --caret` imprime la fuente elegida.
+- *Ráfagas*: un efecto sobre otro ya visible en la misma ventana reutiliza la posición (no consulta ni bloquea) y suma al contador `×N` (tope `×9+`).
+- *Salida anticipada*: el runner marca (`effect::mark_typed`) las pulsaciones reales que escriben sin corregir; el hilo del efecto lo lee por fotograma y llama a `Timeline::dismiss` (mínimo 380 ms visible, salida de 140 ms). Sin canales ni `PostMessage` por tecla.
+- No hecho (decisión): blur acrílico (exige DirectComposition), DirectWrite y sonido.

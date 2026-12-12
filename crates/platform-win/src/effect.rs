@@ -23,6 +23,34 @@ pub struct Effect {
     pub to: Option<Box<str>>,
 }
 
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+/// Milisegundos desde el primer uso (≥ 1), reloj común del runner y del hilo del efecto.
+pub fn clock_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+static LAST_TYPED: AtomicU64 = AtomicU64::new(0);
+
+/// El usuario acaba de teclear algo (sin corrección): el efecto en pantalla puede irse.
+pub fn mark_typed() {
+    LAST_TYPED.store(clock_ms(), Ordering::Relaxed);
+}
+
+/// Instante (`clock_ms`) de la última pulsación que escribe, o 0 si no hubo.
+pub fn last_typed_ms() -> u64 {
+    LAST_TYPED.load(Ordering::Relaxed)
+}
+
+/// ¿Esta tecla escribe o borra texto? (letras, dígitos, espacio, Intro, Retroceso y signos).
+/// Los modificadores sueltos, las flechas y las teclas de función no cuentan.
+pub fn is_typing_key(vk: u16) -> bool {
+    matches!(vk, 0x08 | 0x0D | 0x20 | 0x30..=0x39 | 0x41..=0x5A | 0x60..=0x6F | 0xBA..=0xC0 | 0xDB..=0xDF)
+}
+
 /// Una palabra suelta: solo letras, de 1 a `MAX_WORD` caracteres.
 fn single_word(s: &str) -> Option<&str> {
     let s = s.trim_end_matches(|c: char| !c.is_alphabetic());
@@ -106,5 +134,17 @@ mod tests {
         assert_eq!(diff_span("esta", "está"), 3..4);
         assert_eq!(diff_span("igual", "igual"), 5..5);
         assert_eq!(diff_span("a", "ab"), 1..2);
+    }
+
+    #[test]
+    fn teclas_que_escriben() {
+        for vk in [0x41, 0x5A, 0x30, 0x20, 0x08, 0x0D, 0xBF, 0xBA] {
+            assert!(is_typing_key(vk), "{vk:#x}");
+        }
+        for vk in [0x10, 0x11, 0x12, 0xA0, 0xA2, 0x25, 0x70, 0x1B, 0x5B] {
+            assert!(!is_typing_key(vk), "{vk:#x}");
+        }
+        mark_typed();
+        assert!(last_typed_ms() >= 1);
     }
 }

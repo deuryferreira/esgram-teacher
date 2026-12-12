@@ -6,6 +6,7 @@
 //! esgram-fx-demo --word camion:camión --undo
 //! esgram-fx-demo --burst 3            tres efectos seguidos (prueba la fusión)
 //! esgram-fx-demo --style minimal
+//! esgram-fx-demo --caret             imprime cada segundo de dónde sale la posición del cursor
 //! ```
 #[cfg(not(windows))]
 fn main() {
@@ -44,6 +45,23 @@ fn main() {
                     FxStyle::Minimal
                 } else {
                     FxStyle::Glass
+                }
+            }
+            "--caret" => {
+                use esgram_platform_win::caret_pick::CaretCache;
+                let mut cache = CaretCache::default();
+                println!("Coloca el cursor en otra app (3 s para cambiar de ventana)…");
+                std::thread::sleep(Duration::from_secs(3));
+                loop {
+                    let now = esgram_platform_win::effect::clock_ms();
+                    let (r, src) = esgram_platform_win::locate_caret(
+                        Duration::from_millis(200),
+                        false,
+                        &mut cache,
+                        now,
+                    );
+                    println!("{src:?}  {r:?}");
+                    std::thread::sleep(Duration::from_secs(1));
                 }
             }
             "--delay" => delay = args.next().and_then(|n| n.parse().ok()).unwrap_or(3),
@@ -113,7 +131,7 @@ fn dump_frames(dir: &str, from: &str, to: &str) {
             to: Some(t_.into()),
         };
         let pal = theme::pick(light, false, FxStyle::Glass, kind);
-        let sp = sprite::build(&e, &pal, 1.5);
+        let sp = sprite::build(&e, &pal, 1.5, 1);
         let tl = Timeline::new(0.0, kind == FxKind::Undo, false);
         let Some(fr) = tl.sample(t) else { continue };
         let canvas = sp.frame_canvas(fr.underline);

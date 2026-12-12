@@ -85,6 +85,7 @@ Leyenda: ⬜ pendiente · 🟨 en curso · ✅ hecho
 ### 🟨 S11.5 · Efecto visual
 - Píldora «glass» animada junto al cursor al **reemplazar** (acento verde, subrayado que se despliega) y al **deshacer** (ámbar, flecha, movimiento inverso). Ventana superpuesta propia: ESGRAM no puede animar el texto real.
 - `[effects] enabled / style = "glass" | "minimal"`; respeta «reducir animaciones», tema claro/oscuro y alto contraste; no se muestra en apps excluidas, contraseñas ni pantalla completa.
+- Posición fiable (cursor clásico → MSAA → UIA → caché → ventana), salida anticipada al seguir escribiendo y contador `×N` en ráfagas. Ver ARQUITECTURA §8.2.
 - Demo sin hook: `esgram-fx-demo` (`--dump <dir>` guarda fotogramas). Pendiente: verificación manual en Notepad/Chrome/Word y a 150 % de DPI.
 
 ### ⬜ S12 · Aprendizaje por señales

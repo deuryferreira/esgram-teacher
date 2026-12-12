@@ -40,8 +40,18 @@ fn undo_arrow(c: &mut Canvas, x0: f32, cy: f32, s: f32, color: Color) {
     c.stroke(p(8.6, 4.4), p(4.0, 5.0), w, color);
 }
 
-/// Construye el sprite de `effect` con la paleta `pal` a la escala `s` (DPI / 96).
-pub fn build(effect: &Effect, pal: &Palette, s: f32) -> Sprite {
+/// Texto del contador de correcciones seguidas (`×2`… `×9+`), si hay más de una.
+pub fn badge_text(count: u32) -> Option<String> {
+    match count {
+        0 | 1 => None,
+        2..=9 => Some(format!("×{count}")),
+        _ => Some("×9+".to_string()),
+    }
+}
+
+/// Construye el sprite de `effect` con la paleta `pal` a la escala `s` (DPI / 96). `count`: nº
+/// de correcciones seguidas que esta píldora resume (≥ 2 añade un distintivo «×N»).
+pub fn build(effect: &Effect, pal: &Palette, s: f32, count: u32) -> Sprite {
     let m = (MARGIN * s).round();
     let text = effect.to.as_deref().filter(|_| !pal.minimal);
 
@@ -82,7 +92,17 @@ pub fn build(effect: &Effect, pal: &Palette, s: f32) -> Sprite {
     } else {
         0.0
     };
-    let w_pill = 2.0 * pad + icon + tw as f32;
+    let badge = badge_text(count);
+    let bgap = (8.0 * s).round();
+    let (bw, bh) = badge.as_deref().map_or((0, 0), |b| {
+        text::measure(b, (px as f32 * 0.82).round() as i32, WEIGHT)
+    });
+    let extra = if badge.is_some() {
+        bgap + bw as f32
+    } else {
+        0.0
+    };
+    let w_pill = 2.0 * pad + icon + tw as f32 + extra;
     let (w, h) = ((w_pill + 2.0 * m) as usize, (h_pill + 2.0 * m) as usize);
     let mut c = Canvas::new(w, h);
     let r = Rect {
@@ -129,6 +149,17 @@ pub fn build(effect: &Effect, pal: &Palette, s: f32) -> Sprite {
         }
     }
 
+    if let Some(b) = badge.as_deref() {
+        let bpx = (px as f32 * 0.82).round() as i32;
+        if let Some(masks) = text::render(b, None, bpx, WEIGHT, bw as usize + 4, bh as usize + 2) {
+            let bx = (tx + tw as f32 + bgap).round() as i32;
+            let by = (cy - bh as f32 / 2.0 - 1.0 * s).round() as i32;
+            let mut dim = pal.text;
+            dim[3] *= 0.55;
+            c.mask(&masks.main, masks.w, masks.h, (bx, by), dim);
+        }
+    }
+
     let th_line = (2.0 * s).max(2.0);
     Sprite {
         anchor: (w as f32 / 2.0, h as f32 / 2.0),
@@ -170,7 +201,7 @@ mod tests {
     #[test]
     fn sprite_de_reemplazo() {
         let pal = pick(false, false, FxStyle::Glass, FxKind::Replace);
-        let s = build(&effect(FxKind::Replace, "camion", "camión"), &pal, 1.0);
+        let s = build(&effect(FxKind::Replace, "camion", "camión"), &pal, 1.0, 1);
         assert!(s.pill.0 > 60 && s.pill.1 == 32);
         assert_eq!(s.canvas.w as i32, s.pill.0 + 2 * s.margin);
         assert!(s.underline.is_some());
@@ -189,8 +220,8 @@ mod tests {
     fn deshacer_lleva_flecha_y_es_mas_ancho() {
         let pal_r = pick(false, false, FxStyle::Glass, FxKind::Replace);
         let pal_u = pick(false, false, FxStyle::Glass, FxKind::Undo);
-        let r = build(&effect(FxKind::Replace, "camion", "camión"), &pal_r, 1.0);
-        let u = build(&effect(FxKind::Undo, "camión", "camion"), &pal_u, 1.0);
+        let r = build(&effect(FxKind::Replace, "camion", "camión"), &pal_r, 1.0, 1);
+        let u = build(&effect(FxKind::Undo, "camión", "camion"), &pal_u, 1.0, 1);
         assert!(u.pill.0 > r.pill.0 - 4);
         let amber = u
             .canvas
@@ -209,18 +240,18 @@ mod tests {
             from: None,
             to: None,
         };
-        let s = build(&e, &pal, 1.0);
+        let s = build(&e, &pal, 1.0, 1);
         assert_eq!(s.pill.0, 18);
         assert!(s.underline.is_none());
         let min = pick(false, false, FxStyle::Minimal, FxKind::Replace);
-        let s = build(&effect(FxKind::Replace, "a", "b"), &min, 1.5);
+        let s = build(&effect(FxKind::Replace, "a", "b"), &min, 1.5, 1);
         assert_eq!(s.pill.0, 27);
     }
 
     #[test]
     fn el_subrayado_crece() {
         let pal = pick(false, false, FxStyle::Glass, FxKind::Replace);
-        let s = build(&effect(FxKind::Replace, "camion", "camión"), &pal, 1.0);
+        let s = build(&effect(FxKind::Replace, "camion", "camión"), &pal, 1.0, 1);
         let count = |p: f32| {
             s.frame_canvas(p)
                 .px
@@ -229,5 +260,18 @@ mod tests {
                 .count()
         };
         assert!(count(1.0) > count(0.3));
+    }
+
+    #[test]
+    fn el_contador_ensancha_y_se_limita() {
+        assert_eq!(badge_text(1), None);
+        assert_eq!(badge_text(2).as_deref(), Some("×2"));
+        assert_eq!(badge_text(12).as_deref(), Some("×9+"));
+        let pal = pick(false, false, FxStyle::Glass, FxKind::Replace);
+        let e = effect(FxKind::Replace, "camion", "camión");
+        let one = build(&e, &pal, 1.0, 1);
+        let three = build(&e, &pal, 1.0, 3);
+        assert!(three.pill.0 > one.pill.0 + 10);
+        assert_eq!(one.pill.1, three.pill.1);
     }
 }

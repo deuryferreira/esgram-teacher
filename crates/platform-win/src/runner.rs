@@ -273,6 +273,16 @@ fn process(
         actions.extend(engine.on_event(sanitize(*ev)));
     }
 
+    // Pulsación real que escribe y no provoca corrección: el efecto en pantalla puede irse.
+    if actions.is_empty()
+        && let Some(k) = item.key
+        && k.counted
+        && !k.up
+        && crate::effect::is_typing_key(k.vk)
+    {
+        crate::effect::mark_typed();
+    }
+
     // Nunca se inyecta en orden incierto: sin tecla retenida, con gate apagado o con una
     // tecla muerta pendiente, se olvida el contexto y solo se reproduce.
     if !actions.is_empty() && (!suppressed || !hook.is_active() || hook.pending_dead().is_some()) {

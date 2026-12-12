@@ -3,6 +3,7 @@
 //! La lógica de traducción de teclas (`keys`, `mods`, `dead`, `translate`, `echo`) es **pura**
 //! y se prueba en cualquier sistema; solo `ffi` toca la API de Windows.
 
+pub mod caret_pick;
 pub mod config;
 pub mod dead;
 pub mod echo;
@@ -23,7 +24,7 @@ pub use ffi::{
     is_excluded, settle, single_instance, start, wake,
 };
 #[cfg(windows)]
-pub use ffi::{ScreenRect, caret_rect};
+pub use ffi::{ScreenRect, locate_caret};
 #[cfg(windows)]
 pub mod runner;
 

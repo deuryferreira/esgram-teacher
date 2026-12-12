@@ -52,6 +52,9 @@ const EXIT_END: f32 = 1040.0;
 const SLIDE_PX: f32 = 6.0;
 const EXIT_SLIDE_PX: f32 = 4.0;
 const SCALE_FROM: f32 = 0.92;
+/// Al seguir escribiendo: la píldora se ve al menos esto y sale en `DISMISS_EXIT` ms.
+const DISMISS_MIN_VISIBLE: f32 = 380.0;
+const DISMISS_EXIT: f32 = 140.0;
 
 // Movimiento reducido: solo un fundido corto.
 const REDUCED_IN: f32 = 80.0;
@@ -66,6 +69,8 @@ pub struct Timeline {
     reduced: bool,
     /// Se salta la entrada (un efecto nuevo encima de otro ya visible).
     skip_entry: bool,
+    /// Salida adelantada (inicio, fin) en tiempo local, por `dismiss`.
+    exit: Option<(f32, f32)>,
 }
 
 impl Timeline {
@@ -75,6 +80,7 @@ impl Timeline {
             undo,
             reduced,
             skip_entry: false,
+            exit: None,
         }
     }
 
@@ -90,6 +96,7 @@ impl Timeline {
             undo,
             reduced: self.reduced,
             skip_entry: visible,
+            exit: None,
         }
     }
 
@@ -105,6 +112,9 @@ impl Timeline {
     }
 
     fn exit_start(&self) -> f32 {
+        if let Some((a, _)) = self.exit {
+            return a;
+        }
         if self.reduced {
             REDUCED_EXIT_START
         } else {
@@ -112,24 +122,49 @@ impl Timeline {
         }
     }
 
-    /// Duración total (ms) desde `start`.
-    pub fn duration(&self) -> f32 {
-        let end = if self.reduced {
+    fn exit_end(&self) -> f32 {
+        if let Some((_, b)) = self.exit {
+            return b;
+        }
+        if self.reduced {
             REDUCED_EXIT_END
         } else {
             EXIT_END
-        };
+        }
+    }
+
+    /// El usuario sigue escribiendo: la píldora sale antes (tras un mínimo visible), con una
+    /// salida corta. Si ya está saliendo, no cambia nada.
+    pub fn dismiss(&self, now_ms: f32) -> Self {
+        let t = self.local(now_ms);
+        if t >= self.exit_start() {
+            return *self;
+        }
+        let a = t.max(DISMISS_MIN_VISIBLE);
+        if a + DISMISS_EXIT >= self.exit_end() {
+            return *self; // ya iba a salir antes que eso
+        }
+        Self {
+            exit: Some((a, a + DISMISS_EXIT)),
+            ..*self
+        }
+    }
+
+    /// Duración total (ms) desde `start`.
+    pub fn duration(&self) -> f32 {
+        let end = self.exit_end();
         if self.skip_entry { end - SLIDE_IN } else { end }
+    }
+
+    /// ¿Se saltó la entrada? (hay otra píldora ya visible).
+    pub fn skips_entry(&self) -> bool {
+        self.skip_entry
     }
 
     /// Fotograma en `now_ms`, o `None` cuando terminó.
     pub fn sample(&self, now_ms: f32) -> Option<Frame> {
         let t = self.local(now_ms);
-        let end = if self.reduced {
-            REDUCED_EXIT_END
-        } else {
-            EXIT_END
-        };
+        let (ex0, end) = (self.exit_start(), self.exit_end());
         if t >= end {
             return None;
         }
@@ -137,7 +172,7 @@ impl Timeline {
         let t = t.max(0.0);
         if self.reduced {
             let fade_in = span(t, 0.0, REDUCED_IN);
-            let fade_out = 1.0 - span(t, REDUCED_EXIT_START, REDUCED_EXIT_END);
+            let fade_out = 1.0 - span(t, ex0, end);
             return Some(Frame {
                 opacity: fade_in.min(fade_out),
                 dy: 0.0,
@@ -146,9 +181,9 @@ impl Timeline {
             });
         }
         let opacity_in = ease_out_cubic(span(t, 0.0, OPACITY_IN));
-        let opacity_out = 1.0 - ease_in_cubic(span(t, EXIT_START, EXIT_END));
+        let opacity_out = 1.0 - ease_in_cubic(span(t, ex0, end));
         let enter_dy = (1.0 - ease_out_cubic(span(t, 0.0, SLIDE_IN))) * SLIDE_PX * dir;
-        let exit_dy = -ease_in_cubic(span(t, EXIT_START, EXIT_END)) * EXIT_SLIDE_PX * dir;
+        let exit_dy = -ease_in_cubic(span(t, ex0, end)) * EXIT_SLIDE_PX * dir;
         let scale = SCALE_FROM + (1.0 - SCALE_FROM) * ease_out_back(span(t, 0.0, SCALE_IN), 1.2);
         let u = ease_in_out_cubic(span(t, UNDERLINE.0, UNDERLINE.1));
         Some(Frame {
@@ -236,5 +271,44 @@ mod tests {
         let tl = Timeline::new(0.0, false, false);
         let next = tl.retarget(1000.0, true);
         assert_eq!(next.sample(1000.0).unwrap().opacity, 0.0);
+    }
+
+    #[test]
+    fn dismiss_adelanta_la_salida_con_minimo_visible() {
+        let tl = Timeline::new(0.0, false, false);
+        let d = tl.dismiss(100.0);
+        assert!(
+            (d.sample(300.0).unwrap().opacity - 1.0).abs() < 1e-4,
+            "mínimo visible"
+        );
+        assert!(d.sample(510.0).unwrap().opacity < 0.5);
+        assert!(d.sample(525.0).is_none());
+        assert!(d.duration() < tl.duration());
+    }
+
+    #[test]
+    fn dismiss_tardio_o_repetido_no_cambia_nada() {
+        let tl = Timeline::new(0.0, false, false);
+        assert_eq!(tl.dismiss(900.0), tl); // ya está saliendo
+        let d = tl.dismiss(100.0);
+        assert_eq!(d.dismiss(200.0), d);
+        let late = tl.dismiss(700.0); // saldría a los 700+140 < 860: sí adelanta
+        assert!(late.duration() < tl.duration());
+    }
+
+    #[test]
+    fn dismiss_con_movimiento_reducido_sigue_siendo_fundido() {
+        let tl = Timeline::new(0.0, false, true).dismiss(50.0);
+        let f = tl.sample(450.0).unwrap();
+        assert_eq!((f.dy, f.scale), (0.0, 1.0));
+        assert!(tl.sample(540.0).is_none());
+    }
+
+    #[test]
+    fn retarget_tras_dismiss_empieza_de_cero() {
+        let d = Timeline::new(0.0, false, false).dismiss(100.0);
+        let next = d.retarget(480.0, false);
+        assert!(!next.skips_entry());
+        assert_eq!(next.sample(480.0).unwrap().opacity, 0.0);
     }
 }
