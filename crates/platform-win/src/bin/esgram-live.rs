@@ -30,6 +30,7 @@ mod live {
     use esgram_platform_win::config::Config;
     use esgram_platform_win::runner::{Notice, run};
     use esgram_platform_win::{disable_gate, single_instance, start};
+    use esgram_store::Writer;
     use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
     unsafe extern "system" fn on_ctrl(_kind: u32) -> i32 {
@@ -42,6 +43,8 @@ mod live {
         retro: bool,
         auto_close: bool,
         verbose: bool,
+        /// Ruta de la base de aprendizaje; `None` = no aprender.
+        learn_db: Option<PathBuf>,
     }
 
     fn parse() -> Options {
@@ -50,6 +53,7 @@ mod live {
             retro: true,
             auto_close: false,
             verbose: false,
+            learn_db: None,
         };
         let mut args = std::env::args().skip(1);
         while let Some(a) = args.next() {
@@ -62,6 +66,8 @@ mod live {
                 "--no-retro" => o.retro = false,
                 "--auto-close" => o.auto_close = true,
                 "--verbose" => o.verbose = true,
+                "--learn" => o.learn_db = esgram_store::default_path(),
+                "--learn-db" => o.learn_db = args.next().map(PathBuf::from),
                 _ => {}
             }
         }
@@ -88,6 +94,7 @@ mod live {
             }
         };
         let config = Config {
+            learn: o.learn_db.is_some(),
             retro_open: o.retro,
             auto_close: o.auto_close,
             ..Config::default()
@@ -109,17 +116,50 @@ mod live {
             o.retro, o.auto_close
         );
         let (_tx, rx) = channel();
-        run(hook, engine, config, rx, o.verbose, |n| match n {
-            Notice::Toggled(on) => println!(
-                "autocorrección {}",
-                if on { "activada" } else { "desactivada" }
-            ),
-            Notice::Failsafe => eprintln!(
-                "aviso: el sistema tardó en responder; corrección desactivada (Ctrl+Shift+F9 la reactiva)."
-            ),
-            Notice::InjectFailed(code) => eprintln!("aviso: SendInput falló (error {code})"),
-            Notice::NeedsRestart => {}
+        let writer = o.learn_db.clone().map(|p| {
+            Writer::spawn(p, |e| {
+                eprintln!("aviso: no se pudo guardar lo aprendido: {e}")
+            })
         });
+        let learn = writer.as_ref().map(Writer::handle);
+        if let Some(p) = &o.learn_db {
+            println!(
+                "Aprendizaje activo (solo palabras sueltas) en {}",
+                p.display()
+            );
+        }
+        run(
+            hook,
+            engine,
+            config,
+            rx,
+            o.verbose,
+            |n| match n {
+                Notice::Toggled(on) => println!(
+                    "autocorrección {}",
+                    if on { "activada" } else { "desactivada" }
+                ),
+                Notice::Failsafe => eprintln!(
+                    "aviso: el sistema tardó en responder; corrección desactivada (Ctrl+Shift+F9 la reactiva)."
+                ),
+                Notice::InjectFailed(code) => eprintln!("aviso: SendInput falló (error {code})"),
+                Notice::NeedsRestart => {}
+            },
+            |record| {
+                if o.verbose {
+                    println!("aprendizaje: {record:?}");
+                }
+                if let Some(h) = &learn {
+                    h.send(record);
+                }
+            },
+            |effect| {
+                if o.verbose {
+                    println!("efecto: {effect:?}");
+                }
+            },
+        );
+        drop(writer);
         ExitCode::SUCCESS
     }
 }

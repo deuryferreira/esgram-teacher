@@ -1,0 +1,240 @@
+//! Línea de tiempo del efecto: funciones puras del tiempo (en ms), sin reloj ni ventana.
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// 0 (invisible) a 1.
+    pub opacity: f32,
+    /// Desplazamiento vertical en px a 96 DPI (positivo = hacia abajo).
+    pub dy: f32,
+    /// Escala alrededor del centro de la píldora.
+    pub scale: f32,
+    /// Progreso del subrayado, de 0 a 1.
+    pub underline: f32,
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub fn ease_in_cubic(t: f32) -> f32 {
+    t.clamp(0.0, 1.0).powi(3)
+}
+
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Rebote suave al final (`c1` ≈ 1,2: sobrepasa muy poco).
+pub fn ease_out_back(t: f32, c1: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
+}
+
+/// Normaliza `t` dentro de `[from, to]` a 0..1.
+fn span(t: f32, from: f32, to: f32) -> f32 {
+    ((t - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+// Tiempos en ms.
+const OPACITY_IN: f32 = 120.0;
+const SLIDE_IN: f32 = 160.0;
+const SCALE_IN: f32 = 180.0;
+const UNDERLINE: (f32, f32) = (90.0, 310.0);
+const EXIT_START: f32 = 860.0;
+const EXIT_END: f32 = 1040.0;
+const SLIDE_PX: f32 = 6.0;
+const EXIT_SLIDE_PX: f32 = 4.0;
+const SCALE_FROM: f32 = 0.92;
+
+// Movimiento reducido: solo un fundido corto.
+const REDUCED_IN: f32 = 80.0;
+const REDUCED_EXIT_START: f32 = 980.0;
+const REDUCED_EXIT_END: f32 = 1100.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timeline {
+    /// Instante (ms) en que empezó.
+    start: f32,
+    undo: bool,
+    reduced: bool,
+    /// Se salta la entrada (un efecto nuevo encima de otro ya visible).
+    skip_entry: bool,
+}
+
+impl Timeline {
+    pub fn new(now_ms: f32, undo: bool, reduced: bool) -> Self {
+        Self {
+            start: now_ms,
+            undo,
+            reduced,
+            skip_entry: false,
+        }
+    }
+
+    /// Un efecto nuevo mientras hay otro: si el actual ya se ve (opacidad > 0,5) y no está
+    /// saliendo, se salta la entrada y se reinicia la permanencia; si no, empieza de cero.
+    pub fn retarget(&self, now_ms: f32, undo: bool) -> Self {
+        let local = self.local(now_ms);
+        let visible = self
+            .sample(now_ms)
+            .is_some_and(|f| f.opacity > 0.5 && local < self.exit_start());
+        Self {
+            start: now_ms,
+            undo,
+            reduced: self.reduced,
+            skip_entry: visible,
+        }
+    }
+
+    /// La misma línea de tiempo, con el origen en `start` (el reloj de un efecto nuevo).
+    pub fn rebased(mut self, start: f32) -> Self {
+        self.start = start;
+        self
+    }
+
+    fn local(&self, now_ms: f32) -> f32 {
+        let t = now_ms - self.start;
+        if self.skip_entry { t + SLIDE_IN } else { t }
+    }
+
+    fn exit_start(&self) -> f32 {
+        if self.reduced {
+            REDUCED_EXIT_START
+        } else {
+            EXIT_START
+        }
+    }
+
+    /// Duración total (ms) desde `start`.
+    pub fn duration(&self) -> f32 {
+        let end = if self.reduced {
+            REDUCED_EXIT_END
+        } else {
+            EXIT_END
+        };
+        if self.skip_entry { end - SLIDE_IN } else { end }
+    }
+
+    /// Fotograma en `now_ms`, o `None` cuando terminó.
+    pub fn sample(&self, now_ms: f32) -> Option<Frame> {
+        let t = self.local(now_ms);
+        let end = if self.reduced {
+            REDUCED_EXIT_END
+        } else {
+            EXIT_END
+        };
+        if t >= end {
+            return None;
+        }
+        let dir = if self.undo { -1.0 } else { 1.0 };
+        let t = t.max(0.0);
+        if self.reduced {
+            let fade_in = span(t, 0.0, REDUCED_IN);
+            let fade_out = 1.0 - span(t, REDUCED_EXIT_START, REDUCED_EXIT_END);
+            return Some(Frame {
+                opacity: fade_in.min(fade_out),
+                dy: 0.0,
+                scale: 1.0,
+                underline: if self.undo { 0.0 } else { 1.0 },
+            });
+        }
+        let opacity_in = ease_out_cubic(span(t, 0.0, OPACITY_IN));
+        let opacity_out = 1.0 - ease_in_cubic(span(t, EXIT_START, EXIT_END));
+        let enter_dy = (1.0 - ease_out_cubic(span(t, 0.0, SLIDE_IN))) * SLIDE_PX * dir;
+        let exit_dy = -ease_in_cubic(span(t, EXIT_START, EXIT_END)) * EXIT_SLIDE_PX * dir;
+        let scale = SCALE_FROM + (1.0 - SCALE_FROM) * ease_out_back(span(t, 0.0, SCALE_IN), 1.2);
+        let u = ease_in_out_cubic(span(t, UNDERLINE.0, UNDERLINE.1));
+        Some(Frame {
+            opacity: opacity_in.min(opacity_out),
+            dy: enter_dy + exit_dy,
+            scale,
+            underline: if self.undo { 1.0 - u } else { u },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn easings_van_de_0_a_1() {
+        for f in [ease_out_cubic, ease_in_cubic, ease_in_out_cubic] {
+            assert_eq!(f(0.0), 0.0);
+            assert!((f(1.0) - 1.0).abs() < 1e-6);
+            let mut prev = 0.0;
+            for i in 0..=100 {
+                let v = f(i as f32 / 100.0);
+                assert!(v + 1e-6 >= prev, "monótona");
+                prev = v;
+            }
+        }
+        assert_eq!(ease_out_back(0.0, 1.2), 0.0);
+        assert!((ease_out_back(1.0, 1.2) - 1.0).abs() < 1e-6);
+        let peak = (0..=100)
+            .map(|i| ease_out_back(i as f32 / 100.0, 1.2))
+            .fold(0.0, f32::max);
+        assert!(peak <= 1.1, "el rebote es leve ({peak})");
+    }
+
+    #[test]
+    fn reemplazo_entra_permanece_y_sale() {
+        let tl = Timeline::new(0.0, false, false);
+        let f0 = tl.sample(0.0).unwrap();
+        assert_eq!(f0.opacity, 0.0);
+        assert!((f0.dy - SLIDE_PX).abs() < 1e-4);
+        assert!((f0.scale - SCALE_FROM).abs() < 1e-4);
+        assert_eq!(f0.underline, 0.0);
+        let f160 = tl.sample(160.0).unwrap();
+        assert!((f160.opacity - 1.0).abs() < 1e-4 && f160.dy.abs() < 1e-4);
+        let hold = tl.sample(500.0).unwrap();
+        assert!((hold.opacity - 1.0).abs() < 1e-4);
+        assert!((hold.underline - 1.0).abs() < 1e-4);
+        let out = tl.sample(1020.0).unwrap();
+        assert!(out.opacity < 0.5 && out.dy < 0.0);
+        assert!(tl.sample(1040.0).is_none() && tl.sample(1100.0).is_none());
+    }
+
+    #[test]
+    fn deshacer_es_el_inverso() {
+        let tl = Timeline::new(0.0, true, false);
+        assert!((tl.sample(0.0).unwrap().dy + SLIDE_PX).abs() < 1e-4);
+        assert!((tl.sample(500.0).unwrap().underline).abs() < 1e-4);
+        assert!((tl.sample(100.0).unwrap().underline - 1.0) < 0.05);
+    }
+
+    #[test]
+    fn movimiento_reducido_solo_funde() {
+        let tl = Timeline::new(0.0, false, true);
+        for t in [0.0, 40.0, 80.0, 500.0, 1050.0] {
+            let f = tl.sample(t).unwrap();
+            assert_eq!((f.dy, f.scale), (0.0, 1.0), "t={t}");
+        }
+        assert_eq!(tl.sample(0.0).unwrap().opacity, 0.0);
+        assert!((tl.sample(500.0).unwrap().opacity - 1.0).abs() < 1e-6);
+        assert!(tl.sample(1100.0).is_none());
+    }
+
+    #[test]
+    fn retarget_en_permanencia_no_repite_la_entrada() {
+        let tl = Timeline::new(0.0, false, false);
+        let next = tl.retarget(500.0, false);
+        let f = next.sample(500.0).unwrap();
+        assert!((f.opacity - 1.0).abs() < 1e-4 && f.dy.abs() < 1e-4);
+        assert!(next.sample(500.0 + next.duration()).is_none());
+    }
+
+    #[test]
+    fn retarget_durante_la_salida_empieza_de_cero() {
+        let tl = Timeline::new(0.0, false, false);
+        let next = tl.retarget(1000.0, true);
+        assert_eq!(next.sample(1000.0).unwrap().opacity, 0.0);
+    }
+}

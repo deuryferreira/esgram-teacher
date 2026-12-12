@@ -24,6 +24,7 @@ language = "es-419"
 autocorrect = true   # estado al iniciar
 retro_open  = true   # «?» o «!» sin apertura añade «¿» o «¡» al inicio de la oración
 auto_close  = false  # «¿» o «¡» inserta también el cierre
+inject_pace_ms = 6   # pausa entre teclas al escribir la corrección (0 = ráfaga); súbela si una app pierde letras
 
 [hotkeys]            # "" desactiva un atajo; Ctrl+Alt no se permite (es AltGr)
 correct = "Ctrl+Shift+Space"
@@ -36,6 +37,13 @@ remove = []          # quita de las de fábrica, p. ej. ["conhost.exe"]
 
 [startup]
 enabled = false      # iniciar con Windows
+
+[effects]
+enabled = true       # animación junto al cursor al reemplazar y al deshacer
+style   = "glass"    # "glass" o "minimal"
+
+[privacy]
+learn = true         # aprende de tus correcciones; guarda solo palabras sueltas, nunca frases
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +56,50 @@ struct RawConfig {
     hotkeys: RawHotkeys,
     exclusions: RawExclusions,
     startup: RawStartup,
+    privacy: RawPrivacy,
+    effects: RawEffects,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawEffects {
+    enabled: bool,
+    style: String,
+}
+
+impl Default for RawEffects {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            style: "glass".into(),
+        }
+    }
+}
+
+/// Estilo del efecto visual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxStyle {
+    Glass,
+    Minimal,
+}
+
+/// Opciones del efecto visual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectsCfg {
+    pub enabled: bool,
+    pub style: FxStyle,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawPrivacy {
+    learn: bool,
+}
+
+impl Default for RawPrivacy {
+    fn default() -> Self {
+        Self { learn: true }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +108,7 @@ struct RawEngine {
     autocorrect: bool,
     retro_open: bool,
     auto_close: bool,
+    inject_pace_ms: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +142,8 @@ impl Default for RawConfig {
             hotkeys: RawHotkeys::default(),
             exclusions: RawExclusions::default(),
             startup: RawStartup::default(),
+            privacy: RawPrivacy::default(),
+            effects: RawEffects::default(),
         }
     }
 }
@@ -99,6 +154,7 @@ impl Default for RawEngine {
             autocorrect: true,
             retro_open: true,
             auto_close: false,
+            inject_pace_ms: 6,
         }
     }
 }
@@ -120,11 +176,16 @@ pub struct Config {
     pub autocorrect: bool,
     pub retro_open: bool,
     pub auto_close: bool,
+    /// Pausa entre teclas al inyectar (ms).
+    pub inject_pace_ms: u32,
     /// Atajos activos (los desactivados con `""` no aparecen).
     pub hotkeys: Vec<Hotkey>,
     pub exclusion_apps: Vec<String>,
     pub exclusion_remove: Vec<String>,
     pub startup: bool,
+    /// Registrar señales de aprendizaje (solo palabras sueltas).
+    pub learn: bool,
+    pub effects: EffectsCfg,
 }
 
 impl Default for Config {
@@ -200,15 +261,34 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         }
         table.push(h);
     }
+    if raw.engine.inject_pace_ms > 20 {
+        return Err(ConfigError::Invalid(
+            "[engine] inject_pace_ms: máximo 20".into(),
+        ));
+    }
     Ok(Config {
         dictionary: raw.dictionary,
         autocorrect: raw.engine.autocorrect,
         retro_open: raw.engine.retro_open,
         auto_close: raw.engine.auto_close,
+        inject_pace_ms: raw.engine.inject_pace_ms,
         hotkeys: table,
         exclusion_apps: raw.exclusions.apps,
         exclusion_remove: raw.exclusions.remove,
         startup: raw.startup.enabled,
+        learn: raw.privacy.learn,
+        effects: EffectsCfg {
+            enabled: raw.effects.enabled,
+            style: match raw.effects.style.as_str() {
+                "glass" => FxStyle::Glass,
+                "minimal" => FxStyle::Minimal,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "[effects] style: «{other}» no existe (usa \"glass\" o \"minimal\")"
+                    )));
+                }
+            },
+        },
     })
 }
 
@@ -361,5 +441,38 @@ mod tests {
         assert!(!r.tick(Some((20, 130)))); // ya aplicado
         assert!(!r.tick(None)); // archivo desaparecido: no pasa nada
         assert!(!r.tick(None));
+    }
+
+    #[test]
+    fn privacidad_aprender() {
+        assert!(Config::default().learn);
+        assert!(!parse("[privacy]\nlearn = false\n").unwrap().learn);
+        assert!(parse("[privacy]\nlearnn = false\n").is_err());
+        assert!(
+            parse("version = 1\n").unwrap().learn,
+            "sin [privacy] sigue valiendo"
+        );
+    }
+
+    #[test]
+    fn efectos() {
+        let d = Config::default().effects;
+        assert!(d.enabled && d.style == FxStyle::Glass);
+        let c = parse("[effects]\nenabled = false\nstyle = \"minimal\"\n").unwrap();
+        assert!(!c.effects.enabled && c.effects.style == FxStyle::Minimal);
+        assert!(parse("[effects]\nstyle = \"neon\"\n").is_err());
+        assert!(parse("[effects]\ncolor = 1\n").is_err());
+    }
+
+    #[test]
+    fn pausa_de_inyeccion() {
+        assert_eq!(Config::default().inject_pace_ms, 6);
+        assert_eq!(
+            parse("[engine]\ninject_pace_ms = 0\n")
+                .unwrap()
+                .inject_pace_ms,
+            0
+        );
+        assert!(parse("[engine]\ninject_pace_ms = 50\n").is_err());
     }
 }

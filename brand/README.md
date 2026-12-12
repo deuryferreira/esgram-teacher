@@ -11,5 +11,5 @@ Imagen de referencia aportada por el autor del proyecto (`source/logo-3d.webp` /
 | `concepts/` | Primera ronda de conceptos en SVG (histórico) |
 
 - `crates/desktop/build.rs` incrusta `icons/icon.ico` en `esgram.exe`; `app/icons/` (Tauri) se regeneró desde la misma imagen (`icon.icns` de macOS sin tocar).
-- El icono de la bandeja (`crates/desktop/src/icon.rs`) usa máscaras de 64 × 64 del cuerpo y del acento (`tray_masks.bin`, extraídas de la imagen) y las pinta con el color del estado.
+- El icono de la bandeja (`crates/desktop/src/icon.rs`) usa el mismo icono de la app (fondo verde opaco, e blanca), reducido a 64 × 64 en `tray_icon.bin`. Los estados se marcan con un punto: ámbar (app excluida), rojo (error); en pausa va en grises.
 - No hay versión vectorial todavía: si se necesita para imprenta o web, hay que vectorizar la imagen.

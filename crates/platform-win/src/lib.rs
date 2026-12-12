@@ -6,21 +6,24 @@
 pub mod config;
 pub mod dead;
 pub mod echo;
+pub mod effect;
 pub mod exclusions;
 pub mod gate;
 pub mod hotkeys;
 pub mod keys;
+pub mod learn;
 pub mod mods;
 pub mod plan;
 pub mod translate;
 
 #[cfg(windows)]
 mod ffi;
-#[cfg(windows)]
 pub use ffi::{
     HookError, HookItem, InputHook, InstanceGuard, disable_gate, exclusion_reason, is_active,
     is_excluded, settle, single_instance, start, wake,
 };
+#[cfg(windows)]
+pub use ffi::{ScreenRect, caret_rect};
 #[cfg(windows)]
 pub mod runner;
 

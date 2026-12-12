@@ -1,2 +1,507 @@
-//! Almacén local del usuario (SQLite): señales de aprendizaje a nivel de palabra.
-//! Nunca guarda texto crudo. Se implementa a partir del Slice 11.
+//! Almacén local del aprendizaje (S11): SQLite con **solo palabras sueltas**, nunca frases.
+//!
+//! Privacidad: el propio almacén filtra todo lo que recibe (`normalize`), venga de quien venga;
+//! las fechas se guardan en días (no en segundos) para no dejar rastro de la hora a la que se
+//! escribe. No depende del motor: define sus propios tipos.
+
+mod writer;
+
+pub use writer::{Writer, WriterHandle, delete_files};
+
+use rusqlite::{Connection, params};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: i32 = 1;
+/// Tope de filas por tabla; al pasarlo se borran las más antiguas hasta el 90 %.
+const MAX_ROWS: i64 = 20_000;
+/// Las palabras desconocidas vistas una sola vez y más viejas que esto se borran.
+const UNKNOWN_TTL_DAYS: i64 = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Auto,
+    Context,
+    Cycle,
+}
+
+impl Kind {
+    fn code(self) -> i64 {
+        match self {
+            Kind::Auto => 1,
+            Kind::Context => 2,
+            Kind::Cycle => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Accepted,
+    Undone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    Correction {
+        typed: String,
+        fixed: String,
+        kind: Kind,
+        outcome: Outcome,
+    },
+    Unknown {
+        word: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub corrections: u64,
+    pub accepted: u64,
+    pub undone: u64,
+    pub unknown: u64,
+    /// (escrita, corregida, veces deshecha), de más a menos.
+    pub top_undone: Vec<(String, String, u64)>,
+    /// (palabra, veces vista), de más a menos.
+    pub top_unknown: Vec<(String, u64)>,
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+    /// La base la creó una versión más nueva de ESGRAM.
+    TooNew(i32),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Sqlite(e) => write!(f, "base de datos: {e}"),
+            StoreError::Io(e) => write!(f, "archivo: {e}"),
+            StoreError::TooNew(v) => write!(f, "la base es de una versión más nueva ({v})"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        StoreError::Sqlite(e)
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// `%APPDATA%\esgram\learn.db`.
+pub fn default_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("esgram").join("learn.db"))
+}
+
+fn today() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64)
+}
+
+/// Filtro de privacidad: devuelve la palabra en minúsculas si es algo que se puede guardar.
+/// `min`: longitud mínima en caracteres.
+pub fn normalize(word: &str, min: usize) -> Option<String> {
+    let word = word.trim();
+    let n = word.chars().count();
+    if !(min..=30).contains(&n) || !word.chars().all(char::is_alphabetic) {
+        return None;
+    }
+    // Solo minúsculas, Capitalizada o MAYÚSCULAS: las mezclas (`aBcD`) suelen ser contraseñas.
+    let first_upper = word.chars().next().is_some_and(char::is_uppercase);
+    let upper = word.chars().filter(|c| c.is_uppercase()).count();
+    if !(upper == 0 || (upper == 1 && first_upper) || upper == n) {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    if !lower.chars().any(is_vowel) {
+        return None;
+    }
+    let cs: Vec<char> = lower.chars().collect();
+    if cs.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]) {
+        return None;
+    }
+    Some(lower)
+}
+
+fn is_vowel(c: char) -> bool {
+    matches!(
+        c,
+        'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü'
+    )
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Abre (o crea) la base. Si está corrupta la aparta como `.corrupt` y crea una nueva.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        match Self::try_open(path) {
+            Ok(store) => Ok(store),
+            Err(StoreError::TooNew(v)) => Err(StoreError::TooNew(v)),
+            Err(_) => {
+                let mut bad = path.as_os_str().to_owned();
+                bad.push(".corrupt");
+                let _ = std::fs::rename(path, PathBuf::from(bad));
+                for ext in ["-wal", "-shm"] {
+                    let mut side = path.as_os_str().to_owned();
+                    side.push(ext);
+                    let _ = std::fs::remove_file(PathBuf::from(side));
+                }
+                Self::try_open(path)
+            }
+        }
+    }
+
+    fn try_open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(StoreError::Sqlite(rusqlite::Error::ExecuteReturnedResults));
+        }
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "secure_delete", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_millis(2000))?;
+        let mut store = Self { conn };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn user_version(&self) -> Result<i32> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    fn migrate(&mut self) -> Result<()> {
+        let v = self.user_version()?;
+        if v > SCHEMA_VERSION {
+            return Err(StoreError::TooNew(v));
+        }
+        if v == 0 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE corrections(
+                    typed TEXT NOT NULL, fixed TEXT NOT NULL, kind INTEGER NOT NULL,
+                    accepted INTEGER NOT NULL DEFAULT 0, undone INTEGER NOT NULL DEFAULT 0,
+                    last_ts INTEGER NOT NULL, PRIMARY KEY(typed, fixed, kind)) WITHOUT ROWID;
+                 CREATE TABLE unknown_words(
+                    word TEXT PRIMARY KEY, count INTEGER NOT NULL,
+                    first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                 CREATE INDEX corrections_ts ON corrections(last_ts);
+                 CREATE INDEX unknown_ts ON unknown_words(last_ts);",
+            )?;
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES('created_day', ?1)",
+                params![today().to_string()],
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Guarda un registro (filtrado). Devuelve cuántos se guardaron (0 o 1).
+    pub fn record(&mut self, record: &Record) -> Result<usize> {
+        self.record_batch(std::slice::from_ref(record))
+    }
+
+    /// Guarda un lote en una sola transacción y purga. Devuelve cuántos pasaron el filtro.
+    pub fn record_batch(&mut self, records: &[Record]) -> Result<usize> {
+        let day = today();
+        let mut stored = 0;
+        let tx = self.conn.transaction()?;
+        for record in records {
+            match record {
+                Record::Correction {
+                    typed,
+                    fixed,
+                    kind,
+                    outcome,
+                } => {
+                    let (Some(typed), Some(fixed)) = (normalize(typed, 2), normalize(fixed, 2))
+                    else {
+                        continue;
+                    };
+                    if typed == fixed {
+                        continue;
+                    }
+                    let (acc, und) = match outcome {
+                        Outcome::Accepted => (1, 0),
+                        Outcome::Undone => (0, 1),
+                    };
+                    tx.execute(
+                        "INSERT INTO corrections(typed, fixed, kind, accepted, undone, last_ts)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                         ON CONFLICT(typed, fixed, kind) DO UPDATE SET
+                           accepted = accepted + excluded.accepted,
+                           undone = undone + excluded.undone,
+                           last_ts = excluded.last_ts",
+                        params![typed, fixed, kind.code(), acc, und, day],
+                    )?;
+                    stored += 1;
+                }
+                Record::Unknown { word } => {
+                    let Some(word) = normalize(word, 3) else {
+                        continue;
+                    };
+                    tx.execute(
+                        "INSERT INTO unknown_words(word, count, first_ts, last_ts)
+                         VALUES(?1, 1, ?2, ?2)
+                         ON CONFLICT(word) DO UPDATE SET
+                           count = count + 1, last_ts = excluded.last_ts",
+                        params![word, day],
+                    )?;
+                    stored += 1;
+                }
+            }
+        }
+        purge_tx(&tx, day)?;
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Purga por antigüedad y por tope de filas.
+    pub fn purge(&mut self, now_day: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        purge_tx(&tx, now_day)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn stats(&self, top: usize) -> Result<Stats> {
+        let top = top as i64;
+        let (corrections, accepted, undone): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(accepted),0), COALESCE(SUM(undone),0) FROM corrections",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let unknown: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM unknown_words", [], |r| r.get(0))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT typed, fixed, undone FROM corrections WHERE undone > 0
+             ORDER BY undone DESC, typed LIMIT ?1",
+        )?;
+        let top_undone = stmt
+            .query_map(params![top], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT word, count FROM unknown_words ORDER BY count DESC, word LIMIT ?1")?;
+        let top_unknown = stmt
+            .query_map(params![top], |r| {
+                Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Stats {
+            corrections: corrections as u64,
+            accepted: accepted as u64,
+            undone: undone as u64,
+            unknown: unknown as u64,
+            top_undone,
+            top_unknown,
+        })
+    }
+
+    /// Borra todo lo aprendido y compacta el archivo.
+    pub fn clear(&mut self) -> Result<()> {
+        self.conn
+            .execute_batch("DELETE FROM corrections; DELETE FROM unknown_words;")?;
+        self.conn.execute_batch("VACUUM")?;
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        Ok(())
+    }
+}
+
+fn purge_tx(tx: &rusqlite::Transaction<'_>, now_day: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM unknown_words WHERE count = 1 AND last_ts < ?1",
+        params![now_day - UNKNOWN_TTL_DAYS],
+    )?;
+    for (table, key, order) in [
+        (
+            "corrections",
+            "typed, fixed, kind",
+            "last_ts ASC, accepted + undone ASC",
+        ),
+        ("unknown_words", "word", "last_ts ASC, count ASC"),
+    ] {
+        let rows: i64 = tx.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))?;
+        if rows > MAX_ROWS {
+            let drop = rows - MAX_ROWS * 9 / 10;
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE ({key}) IN
+                     (SELECT {key} FROM {table} ORDER BY {order} LIMIT ?1)"
+                ),
+                params![drop],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corr(t: &str, f: &str, outcome: Outcome) -> Record {
+        Record::Correction {
+            typed: t.into(),
+            fixed: f.into(),
+            kind: Kind::Auto,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn migracion_idempotente_y_version_nueva_rechazada() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.user_version().unwrap(), 1);
+        let mut s = s;
+        s.migrate().unwrap();
+        assert_eq!(s.user_version().unwrap(), 1);
+        s.conn.pragma_update(None, "user_version", 9).unwrap();
+        assert!(matches!(s.migrate(), Err(StoreError::TooNew(9))));
+    }
+
+    #[test]
+    fn acumula_aceptadas_y_deshechas() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.record(&corr("camion", "camión", Outcome::Accepted))
+            .unwrap();
+        s.record(&corr("camion", "camión", Outcome::Accepted))
+            .unwrap();
+        s.record(&corr("Camion", "camión", Outcome::Undone))
+            .unwrap();
+        let st = s.stats(5).unwrap();
+        assert_eq!((st.corrections, st.accepted, st.undone), (1, 2, 1));
+        assert_eq!(st.top_undone, vec![("camion".into(), "camión".into(), 1)]);
+    }
+
+    #[test]
+    fn filtro_de_privacidad() {
+        for bad in [
+            "abc123",
+            "a@b.com",
+            "www.x.com",
+            "aBcD",
+            "x",
+            "zzzz",
+            "hola mundo",
+            "bcdfg",
+            "",
+            "https://a.b",
+        ] {
+            assert_eq!(normalize(bad, 2), None, "{bad:?}");
+        }
+        assert_eq!(normalize("Camion", 2).as_deref(), Some("camion"));
+        assert_eq!(normalize("CAMION", 2).as_deref(), Some("camion"));
+        assert_eq!(normalize("camión", 2).as_deref(), Some("camión"));
+        assert_eq!(normalize("ab", 3), None);
+
+        let mut s = Store::open_in_memory().unwrap();
+        let n = s
+            .record_batch(&[
+                corr("camion", "camion", Outcome::Accepted), // iguales
+                corr("hola mundo", "hola", Outcome::Accepted),
+                Record::Unknown { word: "x9".into() },
+                Record::Unknown {
+                    word: "blorfa".into(),
+                },
+            ])
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(s.stats(5).unwrap().unknown, 1);
+    }
+
+    #[test]
+    fn purga_por_edad_y_por_tope() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO unknown_words VALUES('vieja', 1, 10, 10), ('usada', 5, 10, 10)",
+                [],
+            )
+            .unwrap();
+        s.purge(today()).unwrap();
+        let st = s.stats(5).unwrap();
+        assert_eq!(st.top_unknown, vec![("usada".into(), 5)]);
+
+        let tx = s.conn.transaction().unwrap();
+        for i in 0..(MAX_ROWS + 100) {
+            tx.execute(
+                "INSERT INTO corrections VALUES(?1, 'x', 1, 1, 0, ?2)",
+                params![format!("w{i}"), today() - 1],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        s.purge(today()).unwrap();
+        assert_eq!(s.stats(1).unwrap().corrections as i64, MAX_ROWS * 9 / 10);
+    }
+
+    #[test]
+    fn clear_deja_todo_a_cero() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.record(&corr("camion", "camión", Outcome::Accepted))
+            .unwrap();
+        s.record(&Record::Unknown {
+            word: "zxqwv".into(),
+        })
+        .unwrap();
+        s.clear().unwrap();
+        assert_eq!(s.stats(5).unwrap(), Stats::default());
+    }
+
+    #[test]
+    fn archivo_corrupto_se_aparta() {
+        let dir = std::env::temp_dir().join(format!("esgram-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("learn.db");
+        std::fs::write(
+            &path,
+            b"esto no es sqlite, ni de lejos, pero ocupa bastante lugar......",
+        )
+        .unwrap();
+        let mut s = Store::open(&path).unwrap();
+        s.record(&corr("camion", "camión", Outcome::Accepted))
+            .unwrap();
+        drop(s);
+        assert!(dir.join("learn.db.corrupt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

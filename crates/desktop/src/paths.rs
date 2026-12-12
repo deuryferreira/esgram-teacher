@@ -9,6 +9,10 @@ pub fn config_dir() -> PathBuf {
         .join("esgram")
 }
 
+pub fn learn_path() -> PathBuf {
+    config_dir().join("learn.db")
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }

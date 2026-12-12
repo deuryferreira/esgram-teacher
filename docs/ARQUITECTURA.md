@@ -237,6 +237,34 @@ Señales que se registran (solo palabras, nunca frases):
 | Palabra desconocida escrita ≥ N veces sin cambios | Propuesta al diccionario personal (auto o con confirmación) |
 | Forma elegida al ciclar una ambigua + palabra vecina | Bigrama de contexto para esa ambigüedad |
 
+### 8.1 Almacén local (S11)
+
+Solo se **registra**; usar las señales para decidir es S12.
+
+- **Dónde:** `%APPDATA%\esgram\learn.db` (SQLite, WAL). No se crea hasta que haya algo que guardar. `[privacy] learn = false` lo apaga en caliente.
+- **Qué se guarda:** `corrections(typed, fixed, kind, accepted, undone, last_ts)` y `unknown_words(word, count, first_ts, last_ts)`. Fechas en **días**, no en segundos. Nunca frases, ni palabras sueltas con dígitos, `@`, `.`, `/`.
+- **Filtro** (`esgram_store::normalize`, en el propio store): solo letras, 2–30 caracteres (desconocidas ≥ 3), minúscula/Capitalizada/MAYÚSCULA (las mezclas `aBcD` parecen contraseñas), al menos una vocal, sin 3 letras iguales seguidas; `typed ≠ fixed`.
+- **Señales** (`esgram_engine::Signal`): `CorrectionKept`, `CorrectionUndone`, `UnknownWord`. «Aceptada» = no deshecha antes de la siguiente tecla o comando. Rechazar con el atajo de ciclar cuenta como deshecha. Las correcciones de la apertura retroactiva no se registran todavía.
+- **Cuarentena:** `platform-win::learn::Quarantine` retiene cada señal 1,5 s; si el campo resulta excluido o de contraseña (UIA tarda ~300 ms) se descarta todo. En campos excluidos el motor ni siquiera ve las teclas.
+- **Escritura:** hilo `esgram-learn` con canal acotado (1024) y lotes (64 registros o 2 s); con la cola llena se descartan señales, nunca se bloquea el hook. Cierre limpio al salir.
+- **Robustez:** `quick_check` al abrir; si falla, el archivo pasa a `learn.db.corrupt` y se crea uno nuevo. Versión de esquema mayor que la propia → no se toca. Tope de 20 000 filas por tabla y purga de desconocidas únicas con más de 180 días.
+- **Borrar:** menú de la bandeja «Borrar lo aprendido…» o `esgram-cli clear`. Ver: `esgram-cli stats`.
+
+### 7.6 Pausa al inyectar
+
+Las apps con TSF (el Bloc de notas moderno) pierden o repiten caracteres con ráfagas largas de paquetes Unicode en un solo `SendInput`. Ahora cada pulsación va en su propio `SendInput` con una pausa corta (`[engine] inject_pace_ms`, 6 ms por defecto, 0 = ráfaga, máx. 20) y, antes de inyectar, espera 3× esa pausa a que la app procese la última tecla real. Con la cola atrasada el Bloc de notas resolvía los paquetes Unicode como la última tecla (`corazón corazón nnnnnnn` a la tercera corrección). Verificado en el Bloc de notas: el `nnnnnn` de S7 queda resuelto.
+
+### 8.2 Efecto visual (S11.5)
+
+Capa aparte: ESGRAM corrige inyectando teclas, así que el texto real no se anima; se dibuja una píldora en una ventana superpuesta (`WS_EX_LAYERED | TRANSPARENT | TOPMOST | NOACTIVATE`).
+
+- **Eventos:** el runner emite `Effect{kind, from, to}` (`platform-win::effect`) tras una inyección correcta (`Replace` al corregir o ciclar, `Undo` al deshacer). Solo lleva **una palabra suelta** de ≤ 24 letras; oraciones, signos o números salen sin texto (cápsula de color). Nada se guarda ni se registra. No se emite en campos excluidos ni con `[effects] enabled = false`.
+- **Hilo propio** (`desktop::fx`): canal acotado (8) con `try_send` + `PostMessage` de despertar, sin punteros. En reposo duerme en `GetMessageW` (0 % de CPU). Varios efectos seguidos se fusionan (`Timeline::retarget`).
+- **Render:** sprite por software (SDF para píldora, sombra gaussiana y trazos; texto GDI en escala de grises como máscara alfa), alfa premultiplicado, `UpdateLayeredWindow`; cada fotograma remuestrea el sprite (escala, desplazamiento, opacidad). Ritmo con `DwmFlush`.
+- **Animación** (`anim.rs`, pura): entrada ~160 ms (fundido, desliz 6 px, escala 0,92→1 con rebote leve), subrayado 90–310 ms, permanencia hasta 860 ms, salida 180 ms; «reducir animaciones» → solo fundido.
+- **Posición:** cursor clásico (`GetGUIThreadInfo`), si no UI Automation `TextPattern2` en un hilo con plazo de 80 ms, si no el puntero. Se coloca encima del cursor (o debajo si no cabe) y dentro del monitor, con DPI por monitor (manifiesto PerMonitorV2).
+- **Seguridad:** se vuelve a comprobar `is_excluded()` justo antes de pintar; sin efecto con pantalla completa/presentación.
+
 ## 9. UI
 
 **Decidido (S0): Tauri 2 para la ventana de ajustes y el instalador** — UI web sin framework (HTML/JS en `app/ui/`), bundler MSI incluido. **Revisado (S10):** la bandeja y el corrector residente son el binario mínimo `esgram` (`crates/desktop`, §7.5); Tauri (`esgram-settings`) solo se abre desde la bandeja. El CLI de Tauri se instala con `npm install` dentro de `app/`.

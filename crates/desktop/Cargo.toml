@@ -6,12 +6,21 @@ license.workspace = true
 authors.workspace = true
 description = "ESGRAM: programa residente con icono en la bandeja (Windows)"
 
+[lib]
+name = "esgram_desktop"
+path = "src/lib.rs"
+
 [[bin]]
 name = "esgram"
 path = "src/main.rs"
 
+[[bin]]
+name = "esgram-fx-demo"
+path = "src/bin/esgram-fx-demo.rs"
+
 [dependencies]
 esgram-engine.workspace = true
+esgram-store.workspace = true
 esgram-dictionary.workspace = true
 esgram-platform-win = { path = "../platform-win" }
 
@@ -21,11 +30,14 @@ winresource = "0.1"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

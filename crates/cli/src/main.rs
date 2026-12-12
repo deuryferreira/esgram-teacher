@@ -6,6 +6,9 @@
 //! opciones: --dict <archivo.esgdict>   (por defecto data/build/es-419.esgdict)
 //!           --toy                        (diccionario de juguete embebido)
 //!           --retro                      (abrir ¿ ¡ al escribir ? !)
+//!
+//! esgram-cli stats [--db learn.db]         (lo aprendido: solo palabras sueltas)
+//! esgram-cli clear [--db learn.db] [--yes] (borra todo lo aprendido)
 //! ```
 
 use std::path::PathBuf;
@@ -30,14 +33,26 @@ fn run() -> Result<(), String> {
     let mut toy = false;
     let mut config = EngineConfig::default();
     let mut positional = Vec::new();
+    let mut db: Option<PathBuf> = None;
+    let mut yes = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dict" => dict_path = args.next().ok_or("falta la ruta de --dict")?.into(),
             "--toy" => toy = true,
             "--retro" => config.retro_open = true,
+            "--db" => db = Some(args.next().ok_or("falta la ruta de --db")?.into()),
+            "--yes" => yes = true,
             _ => positional.push(arg),
         }
+    }
+    if let [command] = positional.as_slice()
+        && matches!(command.as_str(), "stats" | "clear")
+    {
+        let path = db
+            .or_else(esgram_store::default_path)
+            .ok_or("no se pudo determinar la ruta de la base (usa --db)")?;
+        return learned(command, &path, yes);
     }
     let [command, text] = positional.as_slice() else {
         return Err(usage());
@@ -74,7 +89,55 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "uso: esgram-cli <corregir|consultar> \"texto\" [--dict archivo] [--toy] [--retro]".into()
+    "uso: esgram-cli <corregir|consultar> \"texto\" [--dict archivo] [--toy] [--retro]\n     esgram-cli <stats|clear> [--db learn.db] [--yes]"
+        .into()
+}
+
+/// `stats` y `clear` sobre la base de aprendizaje.
+fn learned(command: &str, path: &std::path::Path, yes: bool) -> Result<(), String> {
+    if !path.exists() {
+        println!("No hay nada aprendido todavía ({}).", path.display());
+        return Ok(());
+    }
+    let mut store = esgram_store::Store::open(path).map_err(|e| e.to_string())?;
+    if command == "stats" {
+        let s = store.stats(20).map_err(|e| e.to_string())?;
+        println!("Base: {}", path.display());
+        println!(
+            "Correcciones distintas: {} (aceptadas {}, deshechas {}) · palabras desconocidas: {}",
+            s.corrections, s.accepted, s.undone, s.unknown
+        );
+        if !s.top_undone.is_empty() {
+            println!("Más deshechas:");
+            for (typed, fixed, n) in &s.top_undone {
+                println!("  {typed} → {fixed}  ×{n}");
+            }
+        }
+        if !s.top_unknown.is_empty() {
+            println!("Desconocidas más frecuentes:");
+            for (word, n) in &s.top_unknown {
+                println!("  {word}  ×{n}");
+            }
+        }
+        return Ok(());
+    }
+    if !yes {
+        eprint!("¿Borrar todo lo aprendido en {}? [s/N] ", path.display());
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            answer.trim().to_lowercase().as_str(),
+            "s" | "si" | "sí" | "y"
+        ) {
+            println!("Cancelado.");
+            return Ok(());
+        }
+    }
+    store.clear().map_err(|e| e.to_string())?;
+    println!("Borrado.");
+    Ok(())
 }
 
 /// Simula que el usuario teclea `text` en una aplicación y aplica las ediciones del motor.

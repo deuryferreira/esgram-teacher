@@ -32,9 +32,17 @@ mod app {
     use esgram_platform_win::config::{self, Config, DEFAULT_TOML};
     use esgram_platform_win::runner::{Notice, run};
     use esgram_platform_win::{disable_gate, single_instance, start, wake};
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
     use crate::{autostart, paths, tray};
+    use esgram_store::Writer;
+    use std::sync::atomic::AtomicBool;
+
+    /// El escritor avisa de un fallo de disco desde su hilo; el runner lo reenvía a la bandeja.
+    static LEARN_FAILED: AtomicBool = AtomicBool::new(false);
 
     fn message_box(text: &str) {
         let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -83,6 +91,10 @@ mod app {
             message_box("ESGRAM ya está en ejecución (mira el icono de la bandeja).");
             return;
         };
+        // SAFETY: llamada sin punteros; debe hacerse antes de crear ventanas.
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
         std::panic::set_hook(Box::new(|info| {
             disable_gate(); // un fallo nunca debe dejar el teclado retenido
             message_box(&format!("ESGRAM se detuvo por un error interno:\n{info}"));
@@ -124,19 +136,48 @@ mod app {
         }
 
         let (tx, rx) = channel();
-        let hwnd = tray::create(tx, config.clone(), config_path, config_error);
+        // El escritor del aprendizaje: la base solo se crea cuando hay algo que guardar.
+        let writer = Writer::spawn(paths::learn_path(), |_| {
+            // El aviso se pide tras crear la ventana (ver más abajo).
+            LEARN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let learn = writer.handle();
+        let fx = esgram_desktop::fx::spawn(config.effects);
+        let hwnd = tray::create(
+            tx,
+            learn.clone(),
+            fx.clone(),
+            config.clone(),
+            config_path,
+            config_error,
+        );
+        let fx_runner = fx.clone();
 
         let runner = std::thread::spawn(move || {
-            run(hook, engine, config, rx, false, |n| {
-                let code = match n {
-                    Notice::Toggled(true) => tray::NOTICE_ON,
-                    Notice::Toggled(false) => tray::NOTICE_OFF,
-                    Notice::Failsafe => tray::NOTICE_FAILSAFE,
-                    Notice::InjectFailed(_) => tray::NOTICE_INJECT_FAILED,
-                    Notice::NeedsRestart => tray::NOTICE_RESTART,
-                };
-                tray::post(hwnd, tray::WM_NOTICE, code);
-            });
+            run(
+                hook,
+                engine,
+                config,
+                rx,
+                false,
+                |n| {
+                    let code = match n {
+                        Notice::Toggled(true) => tray::NOTICE_ON,
+                        Notice::Toggled(false) => tray::NOTICE_OFF,
+                        Notice::Failsafe => tray::NOTICE_FAILSAFE,
+                        Notice::InjectFailed(_) => tray::NOTICE_INJECT_FAILED,
+                        Notice::NeedsRestart => tray::NOTICE_RESTART,
+                    };
+                    tray::post(hwnd, tray::WM_NOTICE, code);
+                },
+                |record| {
+                    learn.send(record);
+                    if LEARN_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        tray::post(hwnd, tray::WM_NOTICE, tray::NOTICE_LEARN_FAILED);
+                    }
+                },
+                |effect| fx_runner.show(effect),
+            );
             tray::post(hwnd, tray::WM_DIED, 0);
         });
 
@@ -146,5 +187,7 @@ mod app {
         disable_gate();
         wake();
         let _ = runner.join();
+        fx.shutdown();
+        drop(writer); // vacía el lote pendiente y cierra la base
     }
 }

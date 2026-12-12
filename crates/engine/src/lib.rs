@@ -100,6 +100,39 @@ struct Pending {
     opener_seg: usize,
 }
 
+/// Cómo se llegó a una forma corregida.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixKind {
+    /// Corrección del diccionario al cerrar la palabra.
+    Auto,
+    /// Corrección por contexto de oración (`¿que` → `¿qué`).
+    Context,
+    /// Forma elegida con el atajo de ciclar.
+    Cycle,
+}
+
+/// Señal de aprendizaje: solo palabras sueltas, nunca frases (ver `docs/ARQUITECTURA.md` §8).
+/// «Aceptada» significa «no deshecha antes de la siguiente tecla o comando».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signal {
+    CorrectionKept {
+        typed: String,
+        fixed: String,
+        kind: FixKind,
+    },
+    CorrectionUndone {
+        typed: String,
+        fixed: String,
+        kind: FixKind,
+    },
+    UnknownWord {
+        word: String,
+    },
+}
+
+/// Tope de señales sin recoger: si nadie las drena, se descartan las más viejas.
+const MAX_SIGNALS: usize = 64;
+
 /// Motor de corrección. Mantiene la palabra en curso y la línea de texto reciente.
 #[derive(Debug)]
 pub struct Engine {
@@ -116,6 +149,11 @@ pub struct Engine {
     protected: Option<String>,
     /// `false`: no se corrige nada solo (la `Line` sigue la pantalla y los comandos funcionan).
     auto: bool,
+    /// Última corrección aún sin resolver (aceptada o deshecha).
+    unconfirmed: Option<(String, String, FixKind)>,
+    /// La palabra en curso es una retomada con Retroceso (ya se contó como desconocida).
+    resumed: bool,
+    signals: Vec<Signal>,
 }
 
 impl Engine {
@@ -134,11 +172,39 @@ impl Engine {
             undo: None,
             protected: None,
             auto: true,
+            unconfirmed: None,
+            resumed: false,
+            signals: Vec::new(),
         }
+    }
+
+    /// Recoge (y vacía) las señales de aprendizaje acumuladas.
+    pub fn drain_signals(&mut self) -> Vec<Signal> {
+        std::mem::take(&mut self.signals)
+    }
+
+    fn emit(&mut self, signal: Signal) {
+        if self.signals.len() >= MAX_SIGNALS {
+            self.signals.remove(0);
+        }
+        self.signals.push(signal);
+    }
+
+    /// Resuelve la corrección pendiente: deshecha (`undone`) o aceptada.
+    fn resolve(&mut self, undone: bool) {
+        let Some((typed, fixed, kind)) = self.unconfirmed.take() else {
+            return;
+        };
+        self.emit(if undone {
+            Signal::CorrectionUndone { typed, fixed, kind }
+        } else {
+            Signal::CorrectionKept { typed, fixed, kind }
+        });
     }
 
     /// Activa o desactiva la autocorrección. Los comandos explícitos siguen funcionando.
     pub fn set_auto(&mut self, on: bool) {
+        self.resolve(false);
         self.auto = on;
         self.ahead.clear();
         self.undo = None;
@@ -146,6 +212,7 @@ impl Engine {
 
     /// Cambia las opciones. Los cierres pendientes se olvidan.
     pub fn set_config(&mut self, config: EngineConfig) {
+        self.resolve(false);
         self.config = config;
         self.ahead.clear();
         self.undo = None;
@@ -159,6 +226,18 @@ impl Engine {
     /// Procesa un evento y devuelve las ediciones a aplicar (vacío = nada que hacer).
     pub fn on_event(&mut self, event: InputEvent) -> Vec<EditAction> {
         let undo = self.undo.take();
+        let undone = matches!(event, InputEvent::Backspace)
+            && matches!(
+                undo,
+                Some(Undo {
+                    kind: UndoKind::Rewrite {
+                        by_backspace: true,
+                        ..
+                    },
+                    ..
+                })
+            );
+        self.resolve(undone);
         match event {
             InputEvent::Reset => self.forget(false),
             InputEvent::ResetAtStart => self.forget(true),
@@ -189,6 +268,25 @@ impl Engine {
     pub fn on_command(&mut self, command: Command) -> Vec<EditAction> {
         let undo = self.undo.take();
         match command {
+            Command::UndoLast => {
+                let undone = matches!(
+                    undo,
+                    Some(Undo {
+                        kind: UndoKind::Rewrite { .. },
+                        ..
+                    })
+                );
+                self.resolve(undone);
+            }
+            Command::CorrectOrCycleLast => match self.unconfirmed.take() {
+                // El usuario rechazó la forma automática; si era un ciclo, lo sustituye el nuevo.
+                Some((typed, fixed, kind)) if kind != FixKind::Cycle => {
+                    self.emit(Signal::CorrectionUndone { typed, fixed, kind });
+                }
+                _ => {}
+            },
+        }
+        match command {
             Command::CorrectOrCycleLast => self.cycle_last(),
             Command::UndoLast => self.undo_last(undo),
         }
@@ -197,6 +295,7 @@ impl Engine {
     /// Olvida el texto conocido. `reliable`: lo que venga empieza en un límite conocido.
     fn forget(&mut self, reliable: bool) -> Vec<EditAction> {
         self.word.clear();
+        self.resumed = false;
         self.protected = None;
         self.line.clear(reliable);
         self.sentence.reset();
@@ -216,15 +315,26 @@ impl Engine {
 
         // Una palabra deshecha y retomada tal cual no se vuelve a corregir.
         let protected = self.protected.take().is_some_and(|p| p == typed);
+        let resumed = std::mem::take(&mut self.resumed);
 
         // El contexto de oración (`¿que`) manda sobre el diccionario.
+        let mut unknown = false;
         let fixed = match self.sentence.fix_word(&typed, delimiter) {
             Some(fixed) => Some((fixed, Origin::Context)),
             None => match self.dictionary.lookup(&typed) {
                 Lookup::Unambiguous(fixed) => Some((fixed, Origin::Auto)),
-                Lookup::Ambiguous | Lookup::Correct | Lookup::Unknown => None,
+                Lookup::Unknown => {
+                    unknown = true;
+                    None
+                }
+                Lookup::Ambiguous | Lookup::Correct => None,
             },
         };
+        if unknown && !protected && !resumed {
+            self.emit(Signal::UnknownWord {
+                word: typed.clone(),
+            });
+        }
         let fixed = if protected || !self.auto { None } else { fixed };
 
         let skips_closer = self.takes_closer(delimiter);
@@ -238,8 +348,15 @@ impl Engine {
 
         self.sentence.on_delimiter(delimiter);
         let mut edit = None;
+        let mut signal = None;
         let (shown, origin, mut actions) = match fixed {
             Some((fixed, origin)) => {
+                let kind = if origin == Origin::Context {
+                    FixKind::Context
+                } else {
+                    FixKind::Auto
+                };
+                signal = Some((typed.clone(), fixed.clone(), kind));
                 let to_delete = typed.chars().count() + 1; // palabra + delimitador
                 let actions = vec![
                     EditAction::Backspace(to_delete),
@@ -275,6 +392,7 @@ impl Engine {
                     by_backspace: true,
                 },
             });
+            self.unconfirmed = signal;
         }
         self.drop_stale_closers();
         actions
@@ -477,6 +595,7 @@ impl Engine {
                 self.protected = Some(shown.clone());
             }
             self.word = shown;
+            self.resumed = true;
         }
     }
 
@@ -522,6 +641,9 @@ impl Engine {
             after: format!("{next}{trailer}"),
         };
         let previous = self.line.clone();
+        if next != typed {
+            self.unconfirmed = Some((typed.clone(), next.clone(), FixKind::Cycle));
+        }
         self.undo = Some(Undo {
             edit,
             kind: UndoKind::Rewrite {
@@ -1400,5 +1522,149 @@ mod tests {
         assert_eq!(cyc("publico {ciclar}{bs}").text(), "público");
         assert_eq!(off("accion {bs}{bs}"), "accio");
         assert_eq!(off("accion x{bs}{bs}"), "acción");
+    }
+
+    // ---- Señales de aprendizaje (S11) ----
+
+    fn kept(t: &str, f: &str, kind: FixKind) -> Signal {
+        Signal::CorrectionKept {
+            typed: t.into(),
+            fixed: f.into(),
+            kind,
+        }
+    }
+    fn undone(t: &str, f: &str, kind: FixKind) -> Signal {
+        Signal::CorrectionUndone {
+            typed: t.into(),
+            fixed: f.into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn correccion_aceptada_con_la_siguiente_tecla() {
+        let mut e = engine();
+        type_str(&mut e, "camion ");
+        assert!(e.drain_signals().is_empty(), "aún sin resolver");
+        type_str(&mut e, "x");
+        assert_eq!(
+            e.drain_signals(),
+            vec![kept("camion", "camión", FixKind::Auto)]
+        );
+        assert!(e.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn deshacer_con_retroceso_o_comando() {
+        let mut e = engine();
+        type_str(&mut e, "camion ");
+        e.on_event(InputEvent::Backspace);
+        assert_eq!(
+            e.drain_signals(),
+            vec![undone("camion", "camión", FixKind::Auto)]
+        );
+
+        let mut e = engine();
+        type_str(&mut e, "camion ");
+        e.on_command(Command::UndoLast);
+        assert_eq!(
+            e.drain_signals(),
+            vec![undone("camion", "camión", FixKind::Auto)]
+        );
+    }
+
+    #[test]
+    fn reset_cuenta_como_aceptada() {
+        let mut e = engine();
+        type_str(&mut e, "camion ");
+        e.on_event(InputEvent::Reset);
+        assert_eq!(
+            e.drain_signals(),
+            vec![kept("camion", "camión", FixKind::Auto)]
+        );
+    }
+
+    #[test]
+    fn rechazar_la_forma_automatica_con_el_atajo() {
+        let mut e = cycling_engine();
+        type_str(&mut e, "accion ");
+        e.on_command(Command::CorrectOrCycleLast);
+        let signals = e.drain_signals();
+        assert_eq!(signals[0], undone("accion", "acción", FixKind::Auto));
+    }
+
+    #[test]
+    fn ciclar_da_una_sola_senal_con_la_forma_final() {
+        let mut e = cycling_engine();
+        type_str(&mut e, "esta");
+        e.on_command(Command::CorrectOrCycleLast);
+        e.on_command(Command::CorrectOrCycleLast);
+        e.on_command(Command::CorrectOrCycleLast);
+        assert!(e.drain_signals().is_empty());
+        type_str(&mut e, " ");
+        let signals = e.drain_signals();
+        let cycles: Vec<_> = signals
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    Signal::CorrectionKept {
+                        kind: FixKind::Cycle,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(cycles.len(), 1, "{signals:?}");
+    }
+
+    #[test]
+    fn palabra_desconocida_se_cuenta_una_vez() {
+        let mut e = engine();
+        type_str(&mut e, "zxqwv ");
+        assert_eq!(
+            e.drain_signals(),
+            vec![Signal::UnknownWord {
+                word: "zxqwv".into()
+            }]
+        );
+        // Retomarla con Retroceso y cerrarla otra vez no la cuenta de nuevo.
+        e.on_event(InputEvent::Backspace);
+        type_str(&mut e, " ");
+        assert!(e.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn enter_no_emite_la_palabra_a_medias() {
+        let mut e = engine();
+        type_str(&mut e, "zxqwv");
+        e.on_event(InputEvent::Char('\n'));
+        assert!(e.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn las_senales_solo_llevan_palabras_sueltas() {
+        let mut e = engine();
+        type_str(&mut e, "la informacion del camion no esta zxqwv, bien. ");
+        e.on_event(InputEvent::Reset);
+        for s in e.drain_signals() {
+            let words: Vec<&str> = match &s {
+                Signal::CorrectionKept { typed, fixed, .. }
+                | Signal::CorrectionUndone { typed, fixed, .. } => vec![typed, fixed],
+                Signal::UnknownWord { word } => vec![word],
+            };
+            for w in words {
+                assert!(w.chars().all(char::is_alphabetic), "{w:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn la_cola_de_senales_tiene_tope() {
+        let mut e = engine();
+        for _ in 0..200 {
+            type_str(&mut e, "zxqwv ");
+        }
+        assert_eq!(e.drain_signals().len(), MAX_SIGNALS);
     }
 }

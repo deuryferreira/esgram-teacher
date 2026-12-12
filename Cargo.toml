@@ -12,6 +12,7 @@ authors = ["Deury Ferreira"]
 [workspace.dependencies]
 esgram-engine = { path = "crates/engine" }
 esgram-dictionary = { path = "crates/dictionary" }
+esgram-store = { path = "crates/store" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -8,9 +8,11 @@ use std::ptr::{null, null_mut};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use esgram_desktop::fx::FxHandle;
 use esgram_platform_win::config::{self, Config, ReloadState};
 use esgram_platform_win::runner::Control;
 use esgram_platform_win::{disable_gate, exclusion_reason, is_active, is_excluded, wake};
+use esgram_store::WriterHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -24,11 +26,12 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    HICON, ICONINFO, KillTimer, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL,
-    SetForegroundWindow, SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+    HICON, ICONINFO, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::autostart;
@@ -44,16 +47,20 @@ pub const NOTICE_ON: usize = 1;
 pub const NOTICE_FAILSAFE: usize = 2;
 pub const NOTICE_INJECT_FAILED: usize = 3;
 pub const NOTICE_RESTART: usize = 4;
+pub const NOTICE_LEARN_FAILED: usize = 5;
 
 const TIMER_ID: usize = 1;
 const ID_AUTO: usize = 1;
 const ID_CONFIG: usize = 2;
 const ID_FOLDER: usize = 3;
 const ID_QUIT: usize = 4;
+const ID_FORGET: usize = 5;
 const ERROR_ICON_SECS: u64 = 5;
 
 struct App {
     tx: Sender<Control>,
+    learn: WriterHandle,
+    fx: FxHandle,
     config: Config,
     config_path: PathBuf,
     reload: ReloadState,
@@ -269,6 +276,7 @@ fn show_menu(hwnd: HWND) {
         let auto = wide("Autocorrección");
         let cfg = wide("Abrir configuración");
         let folder = wide("Abrir carpeta de configuración");
+        let forget = wide("Borrar lo aprendido…");
         let quit_label = wide("Salir");
         let flags = if is_active() {
             MF_STRING | MF_CHECKED
@@ -279,6 +287,7 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_CONFIG, cfg.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FOLDER, folder.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_FORGET, forget.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_label.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
@@ -311,9 +320,33 @@ fn show_menu(hwnd: HWND) {
                     open_path(&p);
                 }
             }
+            ID_FORGET => forget_learned(hwnd),
             ID_QUIT => quit(hwnd),
             _ => {}
         }
+    }
+}
+
+/// «Borrar lo aprendido…»: pide confirmación y vacía el almacén de aprendizaje.
+fn forget_learned(hwnd: HWND) {
+    let text = wide(
+        "¿Borrar todo lo que ESGRAM ha aprendido (palabras corregidas, deshechas y desconocidas)?\n\nNo se puede deshacer.",
+    );
+    let caption = wide("ESGRAM");
+    // SAFETY: cadenas UTF-16 terminadas en nul vigentes durante la llamada.
+    let answer = unsafe {
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        )
+    };
+    if answer == IDYES
+        && let Some(handle) = APP.with(|a| a.borrow().as_ref().map(|x| x.learn.clone()))
+    {
+        handle.clear();
+        balloon(hwnd, "ESGRAM", "Se borró lo aprendido.", false);
     }
 }
 
@@ -342,6 +375,7 @@ fn check_reload(hwnd: HWND) {
             Ok(new) => {
                 if new != app.config {
                     let _ = app.tx.send(Control::Apply(Box::new(new.clone())));
+                    app.fx.set_config(new.effects);
                     if new.startup != app.config.startup
                         && let Ok(exe) = std::env::current_exe()
                     {
@@ -407,6 +441,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     "ESGRAM",
                     "No se pudo escribir en la aplicación activa (¿se ejecuta como administrador?).",
                     true,
+                ),
+                NOTICE_LEARN_FAILED => balloon(
+                    hwnd,
+                    "ESGRAM",
+                    "No se pudo guardar lo aprendido; ESGRAM sigue corrigiendo con normalidad.",
+                    false,
                 ),
                 NOTICE_RESTART => balloon(
                     hwnd,
@@ -475,6 +515,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 /// Crea la ventana oculta, el icono y el temporizador. Devuelve el `HWND` como entero.
 pub fn create(
     tx: Sender<Control>,
+    learn: WriterHandle,
+    fx: FxHandle,
     config: Config,
     config_path: PathBuf,
     startup_error: Option<String>,
@@ -517,6 +559,8 @@ pub fn create(
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 tx,
+                learn,
+                fx,
                 config,
                 config_path,
                 reload,

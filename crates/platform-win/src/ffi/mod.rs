@@ -1,5 +1,7 @@
 //! API pública del hook de entrada de Windows (solo lectura).
 
+mod caret;
+pub use caret::{ScreenRect, caret_rect};
 mod hook;
 mod inject;
 mod uia;
@@ -230,6 +232,11 @@ impl InputHook {
         for (i, slot) in hook::TABLE.iter().enumerate() {
             slot.store(table.get(i).map_or(0, |h| h.pack()), Ordering::SeqCst);
         }
+    }
+
+    /// Pausa entre teclas al inyectar, en ms (0 = una sola ráfaga).
+    pub fn set_inject_pace(&self, ms: u32) {
+        inject::set_pace(ms);
     }
 
     /// Activa o desactiva los atajos globales (independiente de la autocorrección).
