@@ -250,6 +250,18 @@ Solo se **registra**; usar las señales para decidir es S12.
 - **Robustez:** `quick_check` al abrir; si falla, el archivo pasa a `learn.db.corrupt` y se crea uno nuevo. Versión de esquema mayor que la propia → no se toca. Tope de 20 000 filas por tabla y purga de desconocidas únicas con más de 180 días.
 - **Borrar:** menú de la bandeja «Borrar lo aprendido…» o `esgram-cli clear`. Ver: `esgram-cli stats`.
 
+### 8.3 Usar lo aprendido (S12)
+
+Las señales de §8.1 ahora **se usan**. El store calcula (`esgram_store::derive`, puro) un perfil a partir de los contadores; el motor lo consulta (`esgram_engine::profile::PersonalProfile`, inmutable, `Arc`). Con el perfil vacío el comportamiento es idéntico al anterior.
+
+- **Excepción:** `undone ≥ exceptions_after (2)` en correcciones automáticas/de contexto **y** `undone > back + accepted/4`. `back` = veces que el usuario volvió a pedir esa forma con el atajo; así la excepción se apaga sola. Solo quita la **autocorrección** (también la de contexto `¿que`): el ciclo con el atajo sigue funcionando.
+- **Palabra propia:** `count ≥ known_after (3)` y vista en ≥ `known_min_days (2)` días distintos. Deja de contarse como desconocida.
+- **Orden al ciclar:** saldo (ciclos aceptados − rechazados) ≥ 2 → esa forma sale primero. Nunca autocorrige.
+- **Flujo:** el hilo `esgram-learn` calcula el perfil al arrancar (solo si la base ya existe), tras cada lote, tras «Borrar», al cambiar umbrales y si otro proceso modifica la base (`PRAGMA data_version`, cada 30 s: así `esgram-cli olvidar` se aplica solo). Lo envía al runner con `Control::SetProfile`; el hook nunca espera al disco. Latencia total ≈ 4 s.
+- **Config** `[learning]`: `apply`, `exceptions_after` (2..10), `known_after` (2..20), `known_min_days` (1..30), `personal_order`. `[privacy] learn` sigue controlando solo el registro.
+- **Herramientas:** `esgram-cli aprendido` (qué aprendió) y `esgram-cli olvidar <palabra>`. La purga por tope de filas ya no borra primero las excepciones vivas.
+- **No hecho (a propósito):** bigramas (S13), autocorregir por frecuencia, UI del diccionario personal (S15).
+
 ### 7.6 Pausa al inyectar
 
 Las apps con TSF (el Bloc de notas moderno) pierden o repiten caracteres con ráfagas largas de paquetes Unicode en un solo `SendInput`. Ahora cada pulsación va en su propio `SendInput` con una pausa corta (`[engine] inject_pace_ms`, 6 ms por defecto, 0 = ráfaga, máx. 20) y, antes de inyectar, espera 3× esa pausa a que la app procese la última tecla real. Con la cola atrasada el Bloc de notas resolvía los paquetes Unicode como la última tecla (`corazón corazón nnnnnnn` a la tercera corrección). Verificado en el Bloc de notas: el `nnnnnn` de S7 queda resuelto.

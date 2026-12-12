@@ -15,12 +15,15 @@
 
 mod context;
 mod line;
+pub mod profile;
 #[doc(hidden)]
 pub mod sim;
 
 use context::Sentence;
 use esgram_dictionary::{Dictionary, Lookup};
 use line::{Line, MAX_REWRITE_CHARS, Origin, Seg};
+use profile::PersonalProfile;
+use std::sync::Arc;
 
 /// Versión del motor, útil para la UI y los logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -154,6 +157,8 @@ pub struct Engine {
     /// La palabra en curso es una retomada con Retroceso (ya se contó como desconocida).
     resumed: bool,
     signals: Vec<Signal>,
+    /// Lo aprendido del usuario (vacío por defecto): excepciones, palabras propias, orden.
+    profile: Arc<PersonalProfile>,
 }
 
 impl Engine {
@@ -175,7 +180,13 @@ impl Engine {
             unconfirmed: None,
             resumed: false,
             signals: Vec::new(),
+            profile: Arc::default(),
         }
+    }
+
+    /// Sustituye el perfil personal. Solo cambia el puntero: no toca el estado de escritura.
+    pub fn set_profile(&mut self, profile: Arc<PersonalProfile>) {
+        self.profile = profile;
     }
 
     /// Recoge (y vacía) las señales de aprendizaje acumuladas.
@@ -330,6 +341,12 @@ impl Engine {
                 Lookup::Ambiguous | Lookup::Correct => None,
             },
         };
+        // Lo aprendido: una palabra que el usuario escribe a menudo no es «desconocida», y una
+        // corrección que rechazó varias veces ya no se aplica sola.
+        if unknown && self.profile.knows(&typed) {
+            unknown = false;
+        }
+        let fixed = fixed.filter(|(f, _)| !self.profile.is_exception(&typed, f));
         if unknown && !protected && !resumed {
             self.emit(Signal::UnknownWord {
                 word: typed.clone(),
@@ -616,6 +633,7 @@ impl Engine {
         };
 
         let mut cycle = self.dictionary.cycle_forms(&typed);
+        self.profile.reorder(&typed, &mut cycle);
         cycle.push(typed.clone()); // la escrita siempre cierra el ciclo
         if !cycle.contains(&shown) {
             cycle.insert(0, shown.clone());
@@ -1666,5 +1684,81 @@ mod tests {
             type_str(&mut e, "zxqwv ");
         }
         assert_eq!(e.drain_signals().len(), MAX_SIGNALS);
+    }
+
+    // ---- Perfil personal (S12) ----
+    fn with_profile(
+        exceptions: &[(&str, &str)],
+        known: &[&str],
+        picks: &[(&str, &str, i64)],
+    ) -> Engine {
+        let mut e = cycling_engine();
+        e.set_profile(Arc::new(PersonalProfile::new(
+            exceptions
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string())),
+            known.iter().map(|w| w.to_string()),
+            picks
+                .iter()
+                .map(|(a, b, n)| (a.to_string(), b.to_string(), *n)),
+        )));
+        e
+    }
+
+    #[test]
+    fn una_excepcion_frena_la_autocorreccion_pero_no_el_ciclo() {
+        let mut e = with_profile(&[("accion", "acción")], &[], &[]);
+        let mut screen = crate::sim::run_script(&mut e, "la accion ");
+        assert_eq!(screen.text(), "la accion ");
+        // El ciclo con el atajo sigue disponible.
+        screen.apply(&e.on_command(Command::CorrectOrCycleLast));
+        assert_eq!(screen.text(), "la acción ");
+    }
+
+    #[test]
+    fn una_excepcion_frena_tambien_las_de_contexto() {
+        let mut plain = cycling_engine();
+        let base = crate::sim::run_script(&mut plain, "¿que ").text();
+        assert_eq!(base, "¿qué ");
+        let mut e = with_profile(&[("que", "qué")], &[], &[]);
+        assert_eq!(crate::sim::run_script(&mut e, "¿que ").text(), "¿que ");
+    }
+
+    #[test]
+    fn una_palabra_conocida_no_se_vuelve_a_contar_como_desconocida() {
+        let mut e = with_profile(&[], &["zxqwv"], &[]);
+        type_str(&mut e, "zxqwv ");
+        assert!(e.drain_signals().is_empty());
+        let mut e = cycling_engine();
+        type_str(&mut e, "zxqwv ");
+        assert_eq!(e.drain_signals().len(), 1);
+    }
+
+    #[test]
+    fn el_orden_personal_cambia_el_primer_paso_del_ciclo() {
+        let word = "publico";
+        let after = |n: usize, e: &mut Engine| {
+            crate::sim::run_script(e, &format!("{word}{}", "{ciclar}".repeat(n))).text()
+        };
+        let base: Vec<String> = (1..=4).map(|n| after(n, &mut cycling_engine())).collect();
+        let target = base
+            .iter()
+            .find(|t| **t != base[0] && *t != word)
+            .expect("el ciclo tiene al menos dos formas distintas de lo escrito")
+            .clone();
+        let mut e = with_profile(&[], &[], &[(word, &target, 5)]);
+        assert_eq!(after(1, &mut e), target);
+    }
+
+    #[test]
+    fn con_perfil_vacio_nada_cambia() {
+        let mut a = cycling_engine();
+        let mut b = cycling_engine();
+        b.set_profile(Arc::default());
+        let script = "la informacion del camion no esta zxqwv, bien. {ciclar}";
+        assert_eq!(
+            crate::sim::run_script(&mut a, script).text(),
+            crate::sim::run_script(&mut b, script).text()
+        );
     }
 }

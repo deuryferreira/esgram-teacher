@@ -88,9 +88,10 @@ Leyenda: ⬜ pendiente · 🟨 en curso · ✅ hecho
 - Posición fiable (cursor clásico → MSAA → UIA → caché → ventana), salida anticipada al seguir escribiendo y contador `×N` en ráfagas. Ver ARQUITECTURA §8.2.
 - Demo sin hook: `esgram-fx-demo` (`--dump <dir>` guarda fotogramas). Pendiente: verificación manual en Notepad/Chrome/Word y a 150 % de DPI.
 
-### ⬜ S12 · Aprendizaje por señales
+### 🟨 S12 · Aprendizaje por señales
 - 2 deshacer de la misma corrección → excepción. Desconocida repetida N veces → diccionario personal.
 - Frecuencias personales para desempatar al ciclar.
+- Hecho: `PersonalProfile` en el motor, cálculo puro en el store, recarga en caliente, `[learning]`, `esgram-cli aprendido|olvidar`. Ver ARQUITECTURA §8.3. Pendiente: verificación manual.
 
 ### ⬜ S13 · Contexto por bigramas
 - Aprender de las formas elegidas al ciclar (`esta bien` → `está bien`).

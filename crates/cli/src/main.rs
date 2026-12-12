@@ -8,6 +8,8 @@
 //!           --retro                      (abrir ¿ ¡ al escribir ? !)
 //!
 //! esgram-cli stats [--db learn.db]         (lo aprendido: solo palabras sueltas)
+//! esgram-cli aprendido [--db learn.db]      (excepciones, palabras propias y orden al ciclar)
+//! esgram-cli olvidar <palabra> [--db ...]   (olvida lo aprendido de esa palabra)
 //! esgram-cli clear [--db learn.db] [--yes] (borra todo lo aprendido)
 //! ```
 
@@ -46,13 +48,20 @@ fn run() -> Result<(), String> {
             _ => positional.push(arg),
         }
     }
-    if let [command] = positional.as_slice()
-        && matches!(command.as_str(), "stats" | "clear")
-    {
-        let path = db
+    let db_path = || {
+        db.clone()
             .or_else(esgram_store::default_path)
-            .ok_or("no se pudo determinar la ruta de la base (usa --db)")?;
-        return learned(command, &path, yes);
+            .ok_or("no se pudo determinar la ruta de la base (usa --db)")
+    };
+    if let [command] = positional.as_slice()
+        && matches!(command.as_str(), "stats" | "clear" | "aprendido")
+    {
+        return learned(command, &db_path()?, yes);
+    }
+    if let [command, word] = positional.as_slice()
+        && command == "olvidar"
+    {
+        return forget(&db_path()?, word);
     }
     let [command, text] = positional.as_slice() else {
         return Err(usage());
@@ -89,7 +98,7 @@ fn run() -> Result<(), String> {
 }
 
 fn usage() -> String {
-    "uso: esgram-cli <corregir|consultar> \"texto\" [--dict archivo] [--toy] [--retro]\n     esgram-cli <stats|clear> [--db learn.db] [--yes]"
+    "uso: esgram-cli <corregir|consultar> \"texto\" [--dict archivo] [--toy] [--retro]\n     esgram-cli <stats|aprendido|clear> [--db learn.db] [--yes]\n     esgram-cli olvidar <palabra> [--db learn.db]"
         .into()
 }
 
@@ -121,6 +130,34 @@ fn learned(command: &str, path: &std::path::Path, yes: bool) -> Result<(), Strin
         }
         return Ok(());
     }
+    if command == "aprendido" {
+        let l = store
+            .learned(&esgram_store::Thresholds::default())
+            .map_err(|e| e.to_string())?;
+        println!("Excepciones (ya no se autocorrigen):");
+        if l.exceptions.is_empty() {
+            println!("  —");
+        }
+        for (typed, fixed) in &l.exceptions {
+            println!("  {typed} → {fixed}");
+        }
+        println!("Palabras tuyas (se respetan):");
+        if l.known.is_empty() {
+            println!("  —");
+        }
+        for w in &l.known {
+            println!("  {w}");
+        }
+        println!("Orden personal al ciclar:");
+        if l.picks.is_empty() {
+            println!("  —");
+        }
+        for (typed, form, n) in &l.picks {
+            println!("  {typed} → {form}  (+{n})");
+        }
+        println!("(con los umbrales por defecto; los de tu config.toml pueden variar)");
+        return Ok(());
+    }
     if !yes {
         eprint!("¿Borrar todo lo aprendido en {}? [s/N] ", path.display());
         let mut answer = String::new();
@@ -137,6 +174,18 @@ fn learned(command: &str, path: &std::path::Path, yes: bool) -> Result<(), Strin
     }
     store.clear().map_err(|e| e.to_string())?;
     println!("Borrado.");
+    Ok(())
+}
+
+/// `olvidar <palabra>`: borra lo aprendido de esa palabra (correcciones y desconocida).
+fn forget(path: &std::path::Path, word: &str) -> Result<(), String> {
+    if !path.exists() {
+        println!("No hay nada aprendido todavía ({}).", path.display());
+        return Ok(());
+    }
+    let mut store = esgram_store::Store::open(path).map_err(|e| e.to_string())?;
+    let n = store.forget(word).map_err(|e| e.to_string())?;
+    println!("Olvidado: {n} registro(s) de «{word}». Se aplica en unos segundos.");
     Ok(())
 }
 

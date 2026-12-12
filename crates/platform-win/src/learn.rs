@@ -2,6 +2,8 @@
 //! un momento en cuarentena. Así, si el campo resulta ser una contraseña (la detección por UI
 //! Automation tarda ~300 ms), lo escrito hasta entonces se descarta sin haber salido de memoria.
 
+use esgram_engine::profile::PersonalProfile;
+use esgram_store::{Learned, Thresholds};
 use std::time::{Duration, Instant};
 
 use esgram_engine::{FixKind, Signal};
@@ -79,6 +81,21 @@ impl Quarantine {
     }
 }
 
+/// Perfil personal del motor a partir de lo aprendido.
+pub fn to_profile(l: Learned) -> PersonalProfile {
+    PersonalProfile::new(l.exceptions, l.known, l.picks)
+}
+
+/// Umbrales del almacén a partir de `[learning]`.
+pub fn thresholds(c: &crate::config::LearningCfg) -> Thresholds {
+    Thresholds {
+        exceptions_after: i64::from(c.exceptions_after),
+        known_after: i64::from(c.known_after),
+        known_min_days: i64::from(c.known_min_days),
+        personal_order: c.personal_order,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +164,17 @@ mod tests {
             to_record(unknown("zz")),
             Record::Unknown { word: "zz".into() }
         );
+    }
+
+    #[test]
+    fn convierte_lo_aprendido_en_perfil_y_umbrales() {
+        let p = to_profile(Learned {
+            exceptions: vec![("camion".into(), "camión".into())],
+            known: vec!["esgram".into()],
+            picks: vec![],
+        });
+        assert!(p.is_exception("camion", "camión") && p.knows("esgram"));
+        let t = thresholds(&crate::config::Config::default().learning);
+        assert_eq!(t, Thresholds::default());
     }
 }

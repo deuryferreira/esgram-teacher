@@ -4,8 +4,10 @@
 //! las fechas se guardan en días (no en segundos) para no dejar rastro de la hora a la que se
 //! escribe. No depende del motor: define sus propios tipos.
 
+mod learned;
 mod writer;
 
+pub use learned::{CorrRow, Learned, Thresholds, UnkRow, derive};
 pub use writer::{Writer, WriterHandle, delete_files};
 
 use rusqlite::{Connection, params};
@@ -334,6 +336,59 @@ impl Store {
         })
     }
 
+    /// Calcula el perfil personal (excepciones, palabras conocidas, orden al ciclar).
+    pub fn learned(&self, t: &Thresholds) -> Result<Learned> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT typed, fixed, kind, accepted, undone FROM corrections")?;
+        let corr = stmt
+            .query_map([], |r| {
+                Ok(CorrRow {
+                    typed: r.get(0)?,
+                    fixed: r.get(1)?,
+                    kind: r.get(2)?,
+                    accepted: r.get(3)?,
+                    undone: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT word, count, first_ts, last_ts FROM unknown_words")?;
+        let unk = stmt
+            .query_map([], |r| {
+                Ok(UnkRow {
+                    word: r.get(0)?,
+                    count: r.get(1)?,
+                    first_ts: r.get(2)?,
+                    last_ts: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(derive(&corr, &unk, t))
+    }
+
+    /// Olvida todo lo aprendido de una palabra escrita. Devuelve cuántas filas se borraron.
+    pub fn forget(&mut self, word: &str) -> Result<usize> {
+        let w = word.to_lowercase();
+        let a = self.conn.execute(
+            "DELETE FROM corrections WHERE lower(typed) = ?1",
+            params![w],
+        )?;
+        let b = self.conn.execute(
+            "DELETE FROM unknown_words WHERE lower(word) = ?1",
+            params![w],
+        )?;
+        Ok(a + b)
+    }
+
+    /// Cambia si el archivo se modificó desde fuera (otro proceso): contador de `data_version`.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
     /// Borra todo lo aprendido y compacta el archivo.
     pub fn clear(&mut self) -> Result<()> {
         self.conn
@@ -355,7 +410,7 @@ fn purge_tx(tx: &rusqlite::Transaction<'_>, now_day: i64) -> Result<()> {
         (
             "corrections",
             "typed, fixed, kind",
-            "last_ts ASC, accepted + undone ASC",
+            "(undone >= 2) ASC, last_ts ASC, accepted + undone ASC", // no se pierden las excepciones vivas
         ),
         ("unknown_words", "word", "last_ts ASC, count ASC"),
     ] {
@@ -503,5 +558,49 @@ mod tests {
         drop(s);
         assert!(dir.join("learn.db.corrupt").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn learned_y_forget_sobre_la_base() {
+        let mut s = Store::open_in_memory().unwrap();
+        for _ in 0..2 {
+            s.record(&corr("camion", "camión", Outcome::Undone))
+                .unwrap();
+        }
+        let l = s.learned(&Thresholds::default()).unwrap();
+        assert_eq!(l.exceptions, vec![("camion".into(), "camión".into())]);
+        assert_eq!(s.forget("Camion").unwrap(), 1);
+        assert!(
+            s.learned(&Thresholds::default())
+                .unwrap()
+                .exceptions
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn la_purga_conserva_las_excepciones_vivas() {
+        let mut s = Store::open_in_memory().unwrap();
+        for _ in 0..2 {
+            s.record(&corr("camion", "camión", Outcome::Undone))
+                .unwrap();
+        }
+        // Lo más antiguo es la excepción: aun así la purga borra primero lo demás.
+        s.conn
+            .execute("UPDATE corrections SET last_ts = 0", [])
+            .unwrap();
+        let tx = s.conn.transaction().unwrap();
+        for i in 0..20_100 {
+            tx.execute(
+                "INSERT INTO corrections(typed, fixed, kind, accepted, undone, last_ts)
+                 VALUES(?1, 'x', 1, 1, 0, 100)",
+                params![format!("w{i}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        s.purge(100).unwrap();
+        let l = s.learned(&Thresholds::default()).unwrap();
+        assert_eq!(l.exceptions.len(), 1);
     }
 }

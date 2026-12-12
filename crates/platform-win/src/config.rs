@@ -44,6 +44,13 @@ style   = "glass"    # "glass" o "minimal"
 
 [privacy]
 learn = true         # aprende de tus correcciones; guarda solo palabras sueltas, nunca frases
+
+[learning]
+apply = true            # usa lo aprendido: excepciones, palabras propias y orden al ciclar
+exceptions_after = 2    # deshacer una corrección tantas veces (2..=10) la desactiva
+known_after = 3         # una palabra desconocida vista tantas veces (2..=20) se respeta…
+known_min_days = 2      # …si además se vio en tantos días distintos (1..=30)
+personal_order = true   # al ciclar, primero las formas que sueles elegir
 "#;
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +64,7 @@ struct RawConfig {
     exclusions: RawExclusions,
     startup: RawStartup,
     privacy: RawPrivacy,
+    learning: RawLearning,
     effects: RawEffects,
 }
 
@@ -88,6 +96,38 @@ pub enum FxStyle {
 pub struct EffectsCfg {
     pub enabled: bool,
     pub style: FxStyle,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLearning {
+    apply: bool,
+    exceptions_after: u32,
+    known_after: u32,
+    known_min_days: u32,
+    personal_order: bool,
+}
+
+impl Default for RawLearning {
+    fn default() -> Self {
+        Self {
+            apply: true,
+            exceptions_after: 2,
+            known_after: 3,
+            known_min_days: 2,
+            personal_order: true,
+        }
+    }
+}
+
+/// Cómo se usa lo aprendido (S12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LearningCfg {
+    pub apply: bool,
+    pub exceptions_after: u32,
+    pub known_after: u32,
+    pub known_min_days: u32,
+    pub personal_order: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,6 +183,7 @@ impl Default for RawConfig {
             exclusions: RawExclusions::default(),
             startup: RawStartup::default(),
             privacy: RawPrivacy::default(),
+            learning: RawLearning::default(),
             effects: RawEffects::default(),
         }
     }
@@ -185,6 +226,7 @@ pub struct Config {
     pub startup: bool,
     /// Registrar señales de aprendizaje (solo palabras sueltas).
     pub learn: bool,
+    pub learning: LearningCfg,
     pub effects: EffectsCfg,
 }
 
@@ -266,6 +308,18 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             "[engine] inject_pace_ms: máximo 20".into(),
         ));
     }
+    let l = &raw.learning;
+    for (name, v, lo, hi) in [
+        ("exceptions_after", l.exceptions_after, 2, 10),
+        ("known_after", l.known_after, 2, 20),
+        ("known_min_days", l.known_min_days, 1, 30),
+    ] {
+        if !(lo..=hi).contains(&v) {
+            return Err(ConfigError::Invalid(format!(
+                "[learning] {name}: debe estar entre {lo} y {hi}"
+            )));
+        }
+    }
     Ok(Config {
         dictionary: raw.dictionary,
         autocorrect: raw.engine.autocorrect,
@@ -277,6 +331,13 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         exclusion_remove: raw.exclusions.remove,
         startup: raw.startup.enabled,
         learn: raw.privacy.learn,
+        learning: LearningCfg {
+            apply: raw.learning.apply,
+            exceptions_after: raw.learning.exceptions_after,
+            known_after: raw.learning.known_after,
+            known_min_days: raw.learning.known_min_days,
+            personal_order: raw.learning.personal_order,
+        },
         effects: EffectsCfg {
             enabled: raw.effects.enabled,
             style: match raw.effects.style.as_str() {
@@ -474,5 +535,21 @@ mod tests {
             0
         );
         assert!(parse("[engine]\ninject_pace_ms = 50\n").is_err());
+    }
+
+    #[test]
+    fn aprendizaje_valores_y_rangos() {
+        let d = Config::default().learning;
+        assert!(d.apply && d.personal_order);
+        assert_eq!(
+            (d.exceptions_after, d.known_after, d.known_min_days),
+            (2, 3, 2)
+        );
+        let c = parse("[learning]\napply = false\nexceptions_after = 4\n").unwrap();
+        assert!(!c.learning.apply);
+        assert_eq!(c.learning.exceptions_after, 4);
+        assert!(parse("[learning]\nexceptions_after = 1\n").is_err());
+        assert!(parse("[learning]\nknown_after = 99\n").is_err());
+        assert!(parse("[learning]\nnope = 1\n").is_err());
     }
 }

@@ -30,7 +30,7 @@ mod app {
     use esgram_dictionary::{Dictionary, Overrides};
     use esgram_engine::Engine;
     use esgram_platform_win::config::{self, Config, DEFAULT_TOML};
-    use esgram_platform_win::runner::{Notice, run};
+    use esgram_platform_win::runner::{Control, Notice, run};
     use esgram_platform_win::{disable_gate, single_instance, start, wake};
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -137,10 +137,20 @@ mod app {
 
         let (tx, rx) = channel();
         // El escritor del aprendizaje: la base solo se crea cuando hay algo que guardar.
-        let writer = Writer::spawn(paths::learn_path(), |_| {
-            // El aviso se pide tras crear la ventana (ver más abajo).
-            LEARN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
-        });
+        let profile_tx = tx.clone();
+        let writer = Writer::spawn_with(
+            paths::learn_path(),
+            |_| {
+                // El aviso se pide tras crear la ventana (ver más abajo).
+                LEARN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+            },
+            move |learned| {
+                let _ = profile_tx.send(Control::SetProfile(std::sync::Arc::new(
+                    esgram_platform_win::learn::to_profile(learned),
+                )));
+            },
+            esgram_platform_win::learn::thresholds(&config.learning),
+        );
         let learn = writer.handle();
         let fx = esgram_desktop::fx::spawn(config.effects);
         let hwnd = tray::create(

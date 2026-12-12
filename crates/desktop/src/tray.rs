@@ -376,6 +376,10 @@ fn check_reload(hwnd: HWND) {
                 if new != app.config {
                     let _ = app.tx.send(Control::Apply(Box::new(new.clone())));
                     app.fx.set_config(new.effects);
+                    if new.learning != app.config.learning {
+                        app.learn
+                            .set_thresholds(esgram_platform_win::learn::thresholds(&new.learning));
+                    }
                     if new.startup != app.config.startup
                         && let Ok(exe) = std::env::current_exe()
                     {

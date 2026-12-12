@@ -21,6 +21,8 @@ pub enum Control {
     Apply(Box<Config>),
     /// Autocorrección para esta sesión (no reescribe el archivo).
     SetAuto(bool),
+    /// Perfil personal recalculado (excepciones, palabras propias, orden al ciclar).
+    SetProfile(std::sync::Arc<esgram_engine::profile::PersonalProfile>),
     Quit,
 }
 
@@ -106,6 +108,9 @@ pub fn run(
     hook.set_exclusions(config.exclusion_list());
     hook.set_hotkeys_enabled(true);
 
+    // Último perfil recibido (se conserva por si `[learning] apply` se apaga y se vuelve a encender).
+    let mut profile: std::sync::Arc<esgram_engine::profile::PersonalProfile> =
+        std::sync::Arc::default();
     let mut warned = false;
     let mut last_reason = String::new();
     let mut quarantine = Quarantine::default();
@@ -124,9 +129,24 @@ pub fn run(
                     set_auto(&hook, &mut engine, on);
                     notify(Notice::Toggled(on));
                 }
+                Ok(Control::SetProfile(p)) => {
+                    profile = p;
+                    engine.set_profile(if config.learning.apply {
+                        profile.clone()
+                    } else {
+                        std::sync::Arc::default()
+                    });
+                }
                 Ok(Control::Apply(new)) => {
                     if apply(&hook, &mut engine, &config, &new) {
                         notify(Notice::NeedsRestart);
+                    }
+                    if config.learning.apply != new.learning.apply {
+                        engine.set_profile(if new.learning.apply {
+                            profile.clone()
+                        } else {
+                            std::sync::Arc::default()
+                        });
                     }
                     config = *new;
                 }
