@@ -20,7 +20,7 @@ pub mod profile;
 pub mod sim;
 
 use context::Sentence;
-use esgram_dictionary::{Dictionary, Lookup};
+use esgram_dictionary::{Dictionary, Lookup, Names, Resolved};
 use line::{Line, MAX_REWRITE_CHARS, Origin, Seg};
 use profile::PersonalProfile;
 use std::sync::Arc;
@@ -159,6 +159,8 @@ pub struct Engine {
     signals: Vec<Signal>,
     /// Lo aprendido del usuario (vacío por defecto): excepciones, palabras propias, orden.
     profile: Arc<PersonalProfile>,
+    /// Nombres del usuario (`nombres.txt`): mandan sobre todo lo demás.
+    user_names: Arc<Names>,
 }
 
 impl Engine {
@@ -181,7 +183,13 @@ impl Engine {
             resumed: false,
             signals: Vec::new(),
             profile: Arc::default(),
+            user_names: Arc::default(),
         }
+    }
+
+    /// Sustituye los nombres del usuario (`nombres.txt`). Solo cambia el puntero.
+    pub fn set_user_names(&mut self, names: Arc<Names>) {
+        self.user_names = names;
     }
 
     /// Sustituye el perfil personal. Solo cambia el puntero: no toca el estado de escritura.
@@ -330,23 +338,31 @@ impl Engine {
 
         // El contexto de oración (`¿que`) manda sobre el diccionario.
         let mut unknown = false;
+        let mut explicit = false; // corrección pedida por el usuario en `nombres.txt`: sin señales
         let fixed = match self.sentence.fix_word(&typed, delimiter) {
             Some(fixed) => Some((fixed, Origin::Context)),
-            None => match self.dictionary.lookup(&typed) {
-                Lookup::Unambiguous(fixed) => Some((fixed, Origin::Auto)),
-                Lookup::Unknown => {
-                    unknown = true;
-                    None
+            None => match self.user_names.resolve_user(&typed) {
+                Some(Resolved::Keep) => None,
+                Some(Resolved::Fix(fixed)) => {
+                    explicit = true;
+                    Some((fixed, Origin::Auto))
                 }
-                Lookup::Ambiguous | Lookup::Correct => None,
+                None => match self.dictionary.lookup(&typed) {
+                    Lookup::Unambiguous(fixed) => Some((fixed, Origin::Auto)),
+                    Lookup::Unknown => {
+                        unknown = true;
+                        None
+                    }
+                    Lookup::Ambiguous | Lookup::Correct => None,
+                },
             },
         };
         // Lo aprendido: una palabra que el usuario escribe a menudo no es «desconocida», y una
         // corrección que rechazó varias veces ya no se aplica sola.
-        if unknown && self.profile.knows(&typed) {
+        if unknown && (self.profile.knows(&typed) || self.dictionary.is_name(&typed)) {
             unknown = false;
         }
-        let fixed = fixed.filter(|(f, _)| !self.profile.is_exception(&typed, f));
+        let fixed = fixed.filter(|(f, _)| explicit || !self.profile.is_exception(&typed, f));
         if unknown && !protected && !resumed {
             self.emit(Signal::UnknownWord {
                 word: typed.clone(),
@@ -373,7 +389,9 @@ impl Engine {
                 } else {
                     FixKind::Auto
                 };
-                signal = Some((typed.clone(), fixed.clone(), kind));
+                if !explicit {
+                    signal = Some((typed.clone(), fixed.clone(), kind));
+                }
                 let to_delete = typed.chars().count() + 1; // palabra + delimitador
                 let actions = vec![
                     EditAction::Backspace(to_delete),
@@ -1759,6 +1777,74 @@ mod tests {
         assert_eq!(
             crate::sim::run_script(&mut a, script).text(),
             crate::sim::run_script(&mut b, script).text()
+        );
+    }
+
+    // ---- Nombres (S12.5) ----
+    fn names_engine(user: &str) -> Engine {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        let dict = Dictionary::from_entries(vec![
+            ("jose".into(), vec![form("José", 4401), form("Jose", 20451)]),
+            ("martinez".into(), vec![form("Martínez", 900)]),
+        ])
+        .unwrap()
+        .with_names(Names::parse_curated("efrain\tEfraín\tauto\njose\tJosé\tauto\n").unwrap());
+        let mut e = Engine::new(dict);
+        e.set_user_names(Arc::new(Names::parse_user(user).unwrap()));
+        e
+    }
+
+    #[test]
+    fn nombre_curado_se_corrige_y_no_es_desconocido() {
+        let mut e = names_engine("");
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hola Jose y Efrain ").text(),
+            "hola José y Efraín "
+        );
+        let signals = e.drain_signals();
+        assert!(!signals.iter().any(|s| matches!(
+            s,
+            Signal::UnknownWord { word } if word == "Efrain" || word == "Jose"
+        )));
+    }
+
+    #[test]
+    fn el_archivo_del_usuario_manda_y_no_deja_senales() {
+        // «Jose» sin tilde se respeta aunque la lista curada diga José.
+        let mut e = names_engine("Jose\n");
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hola Jose ").text(),
+            "hola Jose "
+        );
+        // Se aplica aunque se teclee en minúscula, y se puede deshacer.
+        let mut e = names_engine("Pérez\nlucía → Lucía\n");
+        assert_eq!(
+            crate::sim::run_script(&mut e, "perez lucia ").text(),
+            "Pérez Lucía "
+        );
+        assert!(e.drain_signals().is_empty());
+        let mut e = names_engine("Pérez\n");
+        assert_eq!(
+            crate::sim::run_script(&mut e, "perez {deshacer}").text(),
+            "perez "
+        );
+        assert!(e.drain_signals().is_empty());
+    }
+
+    #[test]
+    fn el_archivo_del_usuario_gana_a_una_excepcion_aprendida() {
+        let mut e = names_engine("Martínez\n");
+        e.set_profile(Arc::new(PersonalProfile::new(
+            [("martinez".to_string(), "martínez".to_string())],
+            [],
+            [],
+        )));
+        assert_eq!(
+            crate::sim::run_script(&mut e, "martinez ").text(),
+            "Martínez "
         );
     }
 }

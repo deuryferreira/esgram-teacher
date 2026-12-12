@@ -93,9 +93,24 @@ Leyenda: ⬜ pendiente · 🟨 en curso · ✅ hecho
 - Frecuencias personales para desempatar al ciclar.
 - Hecho: `PersonalProfile` en el motor, cálculo puro en el store, recarga en caliente, `[learning]`, `esgram-cli aprendido|olvidar`. Ver ARQUITECTURA §8.3. Pendiente: verificación manual.
 
+### 🟨 S12.5 · Nombres propios y apellidos (va antes de S13)
+_Hecho (falta verificación manual): ver ARQUITECTURA §8.2b. La lista curada trae ~870 entradas (Wikidata no etiqueta más); `Martinez` ya funcionaba en el CLI._
+Plan (Opus). Paso 0: comprobar por qué `Martinez` no se corrige en la app (el CLI sí): ¿excepción S12 en `esgram-cli aprendido` o `.esgdict` viejo junto al exe?; fijar casos en `golden.tsv`.
+- **Hallazgo:** RLA-ES trae variantes sin tilde (`Jose`, `Maria`, `Angel`) → `Correct`; `maria` → `maría` pierde la mayúscula; faltan `Efrain`, `Tobias`, `Gaston`.
+- **Capa nueva `Names`** (`dictionary/src/names.rs`, no reutiliza `Overrides`): curada (embebida) + del usuario (`Arc<Names>` recargable en caliente).
+- **Precedencia:** `nombres.txt` > excepción S12 > `overrides.tsv` > lista curada > léxico.
+- **Archivo del usuario** `%APPDATA%\esgram\nombres.txt`: `Martínez` (forma correcta), `jose → José`, o `Jose` (respetar tal cual). Se aplica aunque se teclee en minúscula. Errores con número de línea; recarga ~2 s; no emite señales (no entra a `learn.db`).
+- **Lista curada** `data/es-419/nombres.tsv` (`clave<TAB>forma<TAB>auto|ciclo`), de **Wikidata (CC0)**: `esgram-dict names-fetch` (SPARQL fijo, manual, 19 países) guarda un snapshot con SHA-256; `esgram-dict names` lo convierte de forma determinista (≥10 portadores, ~100–250 KB). Descartados RENAPER (solo Argentina, solo nombres, CC-BY) e INE/INEGI (sin licencia clara).
+- **Seguridad:** solo autocorrige sola si es `auto`, lo escrito empieza en mayúscula y la minúscula sin tilde **no** es palabra válida. Si no, solo entra al ciclo (`Tomas`, `Lucia`, `Cesar`); `Rosa`/`Pilar` no se tocan; `jose` en minúscula no se autocorrige.
+- **No hacer:** capitalizar lo tecleado en minúscula desde la lista curada, guardar nombres en `learn.db`, leer el archivo en el hilo del hook, SPARQL en el build, cambiar `.esgdict`, corregir algo que no sean tildes.
+
 ### ⬜ S13 · Contexto por bigramas
-- Aprender de las formas elegidas al ciclar (`esta bien` → `está bien`).
-- Primero solo como sugerencia; autocorrección solo con confianza alta.
+- Aprender, de la forma elegida al ciclar, qué forma quiere el usuario según la palabra de la **izquierda** (`todo esta` → `está`). El contexto derecho (`esta bien`) queda para S13b (corrección diferida hacia atrás).
+- **Privacidad:** conjunto cerrado de palabras objetivo (claves `ciclo` de `overrides.tsv` + `contexto.tsv`, ~30); la vecina solo se guarda si es frecuente (rango ≤ 3000), en minúscula y pegada por un espacio. Sin hash, sin trigramas, sin hora.
+- **Señal** `Signal::ContextChoice{prev,typed,form,outcome}`; esquema SQLite v2 (`bigrams`, migración 0→1→2, tope 20 000 filas).
+- **Umbrales:** orden si `chosen − rejected ≥ 2`; autocorrección solo con `chosen ≥ 4`, ≥ 2 días, ratio ≥ 0,9 y `rejected < 2`; dos deshacer la apagan. `[learning] context_order`, `context_auto`, `context_after`.
+- **Motor:** `Line::prev_word()`; `PersonalProfile.context`; primero solo ordena el ciclo, luego autocorrige tras `context_auto`. Curada pequeña `contexto.tsv` (`todo esta` → `está`, `a el` → `él`).
+- **No hacer:** corregir hacia atrás, consultar SQLite desde el motor, ampliar el conjunto objetivo a todo el léxico.
 
 ### ⬜ S14 · Errores más allá de tildes (opt-in)
 - SymSpell distancia 1 para typos frecuentes (`porqeu → porque`), solo con muy alta confianza.

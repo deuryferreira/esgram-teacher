@@ -16,3 +16,7 @@ pub fn learn_path() -> PathBuf {
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
+
+pub fn names_path() -> PathBuf {
+    config_dir().join("nombres.txt")
+}

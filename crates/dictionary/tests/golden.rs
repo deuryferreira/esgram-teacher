@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use esgram_dictionary::{Dictionary, Lookup, Overrides};
+use esgram_dictionary::{Dictionary, Lookup, Names, Overrides};
 
 fn repo(path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -14,9 +14,10 @@ fn repo(path: &str) -> PathBuf {
 #[test]
 fn diccionario_real_cumple_golden() {
     let dict_path = repo("data/build/es-419.esgdict");
-    let Ok(dict) =
-        Dictionary::load(&dict_path).map(|d| d.with_overrides(Overrides::builtin_es_419()))
-    else {
+    let Ok(dict) = Dictionary::load(&dict_path).map(|d| {
+        d.with_overrides(Overrides::builtin_es_419())
+            .with_names(Names::builtin_es_419())
+    }) else {
         eprintln!(
             "AVISO: falta {dict_path:?} (ejecuta `esgram-dict fetch` y `esgram-dict build`); prueba omitida"
         );

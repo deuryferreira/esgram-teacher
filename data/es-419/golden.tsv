@@ -125,3 +125,19 @@ solo	=
 guion	=
 truhan	=
 Publico	=
+
+# Nombres propios (S12.5): con mayúscula se corrigen; en minúscula no se capitalizan solos
+Jose	José
+JOSE	JOSÉ
+Maria	María
+Efrain	Efraín
+Tobias	Tobías
+Gaston	Gastón
+Martinez	Martínez
+Lopez	López
+Ramirez	Ramírez
+Lucia	=
+Tomas	=
+Rosa	=
+Pilar	=
+jose	~

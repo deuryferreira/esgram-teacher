@@ -250,6 +250,15 @@ Solo se **registra**; usar las señales para decidir es S12.
 - **Robustez:** `quick_check` al abrir; si falla, el archivo pasa a `learn.db.corrupt` y se crea uno nuevo. Versión de esquema mayor que la propia → no se toca. Tope de 20 000 filas por tabla y purga de desconocidas únicas con más de 180 días.
 - **Borrar:** menú de la bandeja «Borrar lo aprendido…» o `esgram-cli clear`. Ver: `esgram-cli stats`.
 
+### 8.2b Nombres propios y apellidos (S12.5)
+
+Capa `esgram_dictionary::Names` (no reutiliza `Overrides`: aquí hay mayúsculas y «respetar»).
+
+- **Lista curada** `data/es-419/nombres.tsv` (`clave<TAB>forma<TAB>auto|ciclo`, ~900 entradas, embebida): sale de Wikidata (CC0) con `esgram-dict names-fetch` (manual, con red; snapshot en `data/es-419/names/wikidata.tsv`) y `esgram-dict names` (determinista, sin red; añade `names/extra.tsv`). `ciclo` si la forma sin tilde también existe como nombre (`Oscar`/`Óscar`).
+- **Seguridad** (`Dictionary::name_fix`): solo autocorrige si la entrada es `auto`, lo escrito empieza en mayúscula y sin tildes, y la minúscula sin tilde **no** es palabra válida (`Tomas`, `Lucia` son verbos: solo ciclo). `jose` en minúscula no se capitaliza solo. En el ciclo, el nombre sale primero. Un nombre de la lista no cuenta como `UnknownWord`.
+- **Archivo del usuario** `%APPDATA%\esgram\nombres.txt` (se crea con plantilla): `Martínez`, `jose → José` o `Oscar` (sin tilde = respetar). Manda sobre todo (también sobre las excepciones de S12), se aplica aunque se teclee en minúscula, y **no emite señales** (nunca entra a `learn.db`). Se recarga como `config.toml` (cada ~2 s, `Control::SetNames`) y, si falla, un globo indica la línea. Menú de bandeja «Editar nombres…».
+- **Precedencia:** contexto de oración > `nombres.txt` > (excepciones S12) > `overrides.tsv` > lista curada > léxico.
+
 ### 8.3 Usar lo aprendido (S12)
 
 Las señales de §8.1 ahora **se usan**. El store calcula (`esgram_store::derive`, puro) un perfil a partir de los contadores; el motor lo consulta (`esgram_engine::profile::PersonalProfile`, inmutable, `Arc`). Con el perfil vacío el comportamiento es idéntico al anterior.

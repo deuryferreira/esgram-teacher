@@ -53,6 +53,16 @@ known_min_days = 2      # …si además se vio en tantos días distintos (1..=30
 personal_order = true   # al ciclar, primero las formas que sueles elegir
 "#;
 
+/// Plantilla de `nombres.txt` (ver `esgram_dictionary::Names::parse_user`).
+pub const NAMES_TEMPLATE: &str = "\
+# Nombres y apellidos propios de ESGRAM. Una palabra por línea; `#` comenta.
+#   Martínez          -> corrige `martinez` a Martínez (aunque lo escribas en minúscula)
+#   jose -> José      -> lo mismo, indicando la forma (también vale la flecha →)
+#   Oscar             -> sin tilde: respeta tal cual, nunca lo cambia a Óscar
+# Se aplica solo al guardar el archivo (en un par de segundos). Una palabra por entrada,
+# solo letras (sin guiones ni apóstrofos).
+";
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -551,5 +561,11 @@ mod tests {
         assert!(parse("[learning]\nexceptions_after = 1\n").is_err());
         assert!(parse("[learning]\nknown_after = 99\n").is_err());
         assert!(parse("[learning]\nnope = 1\n").is_err());
+    }
+
+    #[test]
+    fn la_plantilla_de_nombres_es_valida_y_vacia() {
+        let n = esgram_dictionary::Names::parse_user(NAMES_TEMPLATE).unwrap();
+        assert!(n.is_empty());
     }
 }

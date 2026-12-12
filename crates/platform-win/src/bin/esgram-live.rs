@@ -83,7 +83,9 @@ mod live {
             return ExitCode::FAILURE;
         };
         let dictionary = match Dictionary::load(&o.dict) {
-            Ok(d) => d.with_overrides(Overrides::builtin_es_419()),
+            Ok(d) => d
+                .with_overrides(Overrides::builtin_es_419())
+                .with_names(esgram_dictionary::Names::builtin_es_419()),
             Err(e) => {
                 eprintln!(
                     "no se pudo cargar el diccionario {:?}: {e}\n\

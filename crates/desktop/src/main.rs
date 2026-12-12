@@ -29,7 +29,7 @@ mod app {
 
     use esgram_dictionary::{Dictionary, Overrides};
     use esgram_engine::Engine;
-    use esgram_platform_win::config::{self, Config, DEFAULT_TOML};
+    use esgram_platform_win::config::{self, Config, DEFAULT_TOML, NAMES_TEMPLATE};
     use esgram_platform_win::runner::{Control, Notice, run};
     use esgram_platform_win::{disable_gate, single_instance, start, wake};
     use windows_sys::Win32::UI::HiDpi::{
@@ -70,6 +70,25 @@ mod app {
                 Err(e) => (Config::default(), Some(e.to_string())),
             },
             Err(e) => (Config::default(), Some(format!("no se pudo leer: {e}"))),
+        }
+    }
+
+    /// Lee `nombres.txt` (lo crea con una plantilla comentada si no existe). Si tiene errores,
+    /// arranca sin él y devuelve el aviso.
+    fn load_names(path: &Path) -> (esgram_dictionary::Names, Option<String>) {
+        if !path.exists() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, NAMES_TEMPLATE.as_bytes()));
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => match esgram_dictionary::Names::parse_user(&text) {
+                Ok(n) => (n, None),
+                Err(e) => (esgram_dictionary::Names::new(), Some(e.to_string())),
+            },
+            Err(_) => (esgram_dictionary::Names::new(), None),
         }
     }
 
@@ -122,7 +141,11 @@ mod app {
                 return;
             }
         };
-        let engine = Engine::with_config(dictionary, config.engine_config());
+        let dictionary = dictionary.with_names(esgram_dictionary::Names::builtin_es_419());
+        let names_path = paths::names_path();
+        let (user_names, names_error) = load_names(&names_path);
+        let mut engine = Engine::with_config(dictionary, config.engine_config());
+        engine.set_user_names(std::sync::Arc::new(user_names));
         let hook = match start() {
             Ok(h) => h,
             Err(e) => {
@@ -159,7 +182,11 @@ mod app {
             fx.clone(),
             config.clone(),
             config_path,
-            config_error,
+            names_path,
+            match (config_error, names_error) {
+                (Some(c), Some(n)) => Some(format!("{c}\n{n}")),
+                (c, n) => c.or(n),
+            },
         );
         let fx_runner = fx.clone();
 

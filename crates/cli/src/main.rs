@@ -72,7 +72,10 @@ fn run() -> Result<(), String> {
     } else {
         let started = Instant::now();
         let dict = Dictionary::load(&dict_path)
-            .map(|d| d.with_overrides(Overrides::builtin_es_419()))
+            .map(|d| {
+                d.with_overrides(Overrides::builtin_es_419())
+                    .with_names(esgram_dictionary::Names::builtin_es_419())
+            })
             .map_err(|e| {
                 format!("{e}\n  genera el diccionario con: esgram-dict fetch && esgram-dict build")
             })?;

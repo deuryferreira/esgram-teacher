@@ -55,6 +55,7 @@ const ID_CONFIG: usize = 2;
 const ID_FOLDER: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_FORGET: usize = 5;
+const ID_NAMES: usize = 6;
 const ERROR_ICON_SECS: u64 = 5;
 
 struct App {
@@ -64,6 +65,8 @@ struct App {
     config: Config,
     config_path: PathBuf,
     reload: ReloadState,
+    names_path: PathBuf,
+    names_reload: ReloadState,
     shown: Option<(IconState, String)>,
     error_until: Option<Instant>,
     taskbar_msg: u32,
@@ -277,6 +280,7 @@ fn show_menu(hwnd: HWND) {
         let cfg = wide("Abrir configuración");
         let folder = wide("Abrir carpeta de configuración");
         let forget = wide("Borrar lo aprendido…");
+        let names_label = wide("Editar nombres…");
         let quit_label = wide("Salir");
         let flags = if is_active() {
             MF_STRING | MF_CHECKED
@@ -287,6 +291,7 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_CONFIG, cfg.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FOLDER, folder.as_ptr());
+        AppendMenuW(menu, MF_STRING, ID_NAMES, names_label.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FORGET, forget.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_label.as_ptr());
@@ -317,6 +322,11 @@ fn show_menu(hwnd: HWND) {
                         .as_ref()
                         .and_then(|x| x.config_path.parent().map(std::path::Path::to_path_buf))
                 }) {
+                    open_path(&p);
+                }
+            }
+            ID_NAMES => {
+                if let Some(p) = APP.with(|a| a.borrow().as_ref().map(|x| x.names_path.clone())) {
                     open_path(&p);
                 }
             }
@@ -360,6 +370,33 @@ fn quit(hwnd: HWND) {
     send(Control::Quit);
     // SAFETY: `hwnd` es nuestra ventana, destruida desde su propio hilo.
     unsafe { DestroyWindow(hwnd) };
+}
+
+/// Sondea `nombres.txt` y aplica los cambios válidos; si hay un error, avisa con la línea.
+fn check_names(hwnd: HWND) {
+    let outcome = APP.with(|a| {
+        let mut guard = a.borrow_mut();
+        let app = guard.as_mut()?;
+        if !app.names_reload.tick(stamp(&app.names_path)) {
+            return None;
+        }
+        let text = std::fs::read_to_string(&app.names_path).ok()?;
+        Some(match esgram_dictionary::Names::parse_user(&text) {
+            Ok(names) => {
+                let _ = app.tx.send(Control::SetNames(std::sync::Arc::new(names)));
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        })
+    });
+    if let Some(Err(msg)) = outcome {
+        balloon(
+            hwnd,
+            "Error en nombres.txt",
+            &format!("{msg}\nSe conserva la lista anterior."),
+            true,
+        );
+    }
 }
 
 /// Sondea `config.toml` (cada ~1 s) y aplica los cambios válidos.
@@ -420,6 +457,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             });
             if check {
                 check_reload(hwnd);
+                check_names(hwnd);
             }
             refresh(hwnd, false);
             0
@@ -523,6 +561,7 @@ pub fn create(
     fx: FxHandle,
     config: Config,
     config_path: PathBuf,
+    names_path: PathBuf,
     startup_error: Option<String>,
 ) -> isize {
     // SAFETY: registro de clase y ventana con cadenas UTF-16 vigentes.
@@ -560,6 +599,8 @@ pub fn create(
         let taskbar_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let mut reload = ReloadState::default();
         reload.mark_applied(stamp(&config_path));
+        let mut names_reload = ReloadState::default();
+        names_reload.mark_applied(stamp(&names_path));
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 tx,
@@ -568,6 +609,8 @@ pub fn create(
                 config,
                 config_path,
                 reload,
+                names_path,
+                names_reload,
                 shown: None,
                 error_until: None,
                 taskbar_msg,

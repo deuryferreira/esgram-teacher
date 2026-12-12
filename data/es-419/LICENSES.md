@@ -24,3 +24,13 @@ se distribuyen como archivo aparte junto al ejecutable.
 
 Obra combinada de RLA-ES (MPL) y FrequencyWords (CC-BY-SA-4.0). Al redistribuirlo hay que
 mantener esta atribución y licenciarlo de forma compatible con ambas.
+
+## Nombres y apellidos (`nombres.tsv`)
+
+- Fuente: **Wikidata**, datos de dominio público (**CC0 1.0**). Etiquetas en español de apellidos
+  y nombres de pila de origen español, obtenidas con `esgram-dict names-fetch` (snapshot en
+  `data/es-419/names/wikidata.tsv`) más un complemento manual (`names/extra.tsv`).
+- `esgram-dict names` lo convierte, de forma determinista, en `data/es-419/nombres.tsv`.
+- Al ser CC0 **sí se embebe en el binario** (no mezcla con el léxico MPL: la regla de seguridad
+  contra el léxico se evalúa en ejecución).
+

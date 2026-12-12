@@ -23,6 +23,8 @@ pub enum Control {
     SetAuto(bool),
     /// Perfil personal recalculado (excepciones, palabras propias, orden al ciclar).
     SetProfile(std::sync::Arc<esgram_engine::profile::PersonalProfile>),
+    /// `nombres.txt` del usuario, recargado.
+    SetNames(std::sync::Arc<esgram_dictionary::Names>),
     Quit,
 }
 
@@ -129,6 +131,7 @@ pub fn run(
                     set_auto(&hook, &mut engine, on);
                     notify(Notice::Toggled(on));
                 }
+                Ok(Control::SetNames(n)) => engine.set_user_names(n),
                 Ok(Control::SetProfile(p)) => {
                     profile = p;
                     engine.set_profile(if config.learning.apply {

@@ -4,6 +4,7 @@
 //! Clave = palabra en minúsculas sin tildes → formas válidas. Ver `docs/ARQUITECTURA.md` §5.
 
 pub mod esgdict;
+pub mod names;
 pub mod overrides;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,6 +12,7 @@ use std::path::Path;
 
 use esgdict::Index;
 pub use esgdict::{Form, NO_RANK};
+pub use names::{NameEntry, Names, Resolved};
 pub use overrides::{Overrides, Rule};
 
 /// Lista de juguete embebida en el binario (reemplazada por el índice `fst` en el Slice 2).
@@ -53,6 +55,7 @@ pub enum Lookup {
 pub struct Dictionary {
     index: Index,
     overrides: Overrides,
+    names: Names,
 }
 
 impl Dictionary {
@@ -67,6 +70,7 @@ impl Dictionary {
         Ok(Self {
             index: Index::from_bytes(bytes).map_err(LoadError::Format)?,
             overrides: Overrides::new(),
+            names: Names::new(),
         })
     }
 
@@ -116,6 +120,38 @@ impl Dictionary {
         self
     }
 
+    /// Lista curada de nombres y apellidos (S12.5).
+    pub fn with_names(mut self, names: Names) -> Self {
+        self.names = names;
+        self
+    }
+
+    /// ¿Está en la lista curada de nombres? (no es una palabra «desconocida»).
+    pub fn is_name(&self, word: &str) -> bool {
+        self.names.get(word).is_some()
+    }
+
+    /// Autocorrección de un nombre propio de la lista curada. Solo si: la entrada es `auto`,
+    /// se tecleó con mayúscula inicial y sin tildes, y la minúscula sin tilde NO es una palabra
+    /// válida (`Tomas` es un verbo: solo ciclo; `Jose` no es palabra: `José`).
+    fn name_fix(&self, typed: &str) -> Option<String> {
+        let entry = self.names.get(typed)?;
+        let starts_upper = typed.chars().next().is_some_and(char::is_uppercase);
+        if !entry.auto || !starts_upper || strip_accents(typed) != typed {
+            return None;
+        }
+        let key = strip_accents(&typed.to_lowercase());
+        if self
+            .forms(typed)
+            .iter()
+            .any(|f| f.text == key && is_lowercase(&f.text))
+        {
+            return None;
+        }
+        let fixed = match_case(typed, &entry.form);
+        (fixed != typed).then_some(fixed)
+    }
+
     /// Formas candidatas para el atajo de ciclado, en orden de preferencia y con la
     /// capitalización de lo escrito. No incluye lo escrito: el motor lo añade al final.
     ///
@@ -144,6 +180,9 @@ impl Dictionary {
                 texts
             }
         };
+        if let Some(entry) = self.names.get(typed) {
+            texts.insert(0, entry.form.clone()); // el nombre propio primero
+        }
         texts.retain(|t| t.to_lowercase() != lower);
         let mut seen = BTreeSet::new();
         texts.retain(|t| seen.insert(t.to_lowercase()));
@@ -169,6 +208,9 @@ impl Dictionary {
             Some(Rule::Cycle(_)) | None => {}
         }
 
+        if let Some(fixed) = self.name_fix(typed) {
+            return Lookup::Unambiguous(fixed);
+        }
         let lower = typed.to_lowercase();
         let mut candidates = self.forms(typed);
         if candidates.is_empty() {
@@ -467,5 +509,55 @@ mod tests {
     fn la_forma_auto_va_primero_en_el_ciclo() {
         let d = with_rules(publico_entries(), "publico\tauto\tpublicó\n");
         assert_eq!(d.cycle_forms("publico"), ["publicó", "público"]);
+    }
+
+    // ---- Nombres propios (S12.5) ----
+    fn with_names() -> Dictionary {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        Dictionary::from_entries(vec![
+            ("jose".into(), vec![form("José", 4401), form("Jose", 20451)]),
+            ("rosa".into(), vec![form("rosa", 2130)]),
+            (
+                "tomas".into(),
+                vec![form("tomas", 2006), form("tomás", 12634)],
+            ),
+        ])
+        .unwrap()
+        .with_names(
+            Names::parse_curated(
+                "jose\tJosé\tauto\ntomas\tTomás\tauto\nefrain\tEfraín\tauto\noscar\tÓscar\tciclo\n",
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn nombre_curado_se_corrige_si_se_capitaliza() {
+        let d = with_names();
+        assert_eq!(d.lookup("Jose"), Lookup::Unambiguous("José".into()));
+        assert_eq!(d.lookup("JOSE"), Lookup::Unambiguous("JOSÉ".into()));
+        assert_eq!(d.lookup("Efrain"), Lookup::Unambiguous("Efraín".into()));
+        // En minúscula no se capitaliza por su cuenta.
+        assert_ne!(d.lookup("efrain"), Lookup::Unambiguous("Efraín".into()));
+        assert!(d.is_name("efrain") && !d.is_name("pedro"));
+    }
+
+    #[test]
+    fn nombre_que_es_palabra_o_modo_ciclo_no_se_autocorrige() {
+        let d = with_names();
+        assert_ne!(d.lookup("Tomas"), Lookup::Unambiguous("Tomás".into()));
+        assert_eq!(d.lookup("Rosa"), Lookup::Correct);
+        assert_eq!(d.lookup("Oscar"), Lookup::Unknown);
+    }
+
+    #[test]
+    fn el_nombre_va_primero_en_el_ciclo() {
+        let d = with_names();
+        assert_eq!(d.cycle_forms("jose")[0], "José");
+        assert_eq!(d.cycle_forms("Tomas")[0], "Tomás");
+        assert_eq!(d.cycle_forms("Oscar"), ["Óscar"]);
     }
 }

@@ -5,6 +5,7 @@
 mod build;
 mod fetch;
 mod hunspell;
+mod names;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,6 +32,8 @@ fn main() -> ExitCode {
     let result = match command.as_deref() {
         Some("fetch") => fetch::run(&root),
         Some("expand") => expand_report(&root),
+        Some("names-fetch") => names::fetch(&root),
+        Some("names") => names::build(&root),
         Some("build") => {
             let out = out.unwrap_or_else(|| root.join("data/build/es-419.esgdict"));
             build::run(&root, &out)
