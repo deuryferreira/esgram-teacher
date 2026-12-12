@@ -63,9 +63,23 @@ pub enum EditAction {
     Delete(usize),
 }
 
+/// Qué hacer con los errores de tecleo (S14).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TyposMode {
+    /// No se tocan (por defecto).
+    #[default]
+    Off,
+    /// El texto no cambia: el atajo de ciclar ofrece candidatos.
+    Suggest,
+    /// Se corrigen solos, con reglas muy estrictas.
+    Auto,
+}
+
 /// Opciones del motor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EngineConfig {
+    /// Errores de tecleo (`porqeu` → `porque`).
+    pub typos: TyposMode,
     /// Al escribir `¿`/`¡` se inserta el cierre y el cursor queda en medio.
     pub auto_close: bool,
     /// Al escribir `?`/`!` sin apertura, se inserta `¿`/`¡` al inicio de la oración.
@@ -112,6 +126,8 @@ pub enum FixKind {
     Context,
     /// Forma elegida con el atajo de ciclar.
     Cycle,
+    /// Corrección de un error de tecleo (S14).
+    Typo,
 }
 
 /// Señal de aprendizaje: solo palabras sueltas, nunca frases (ver `docs/ARQUITECTURA.md` §8).
@@ -130,6 +146,14 @@ pub enum Signal {
     },
     UnknownWord {
         word: String,
+    },
+    /// Con la palabra anterior `prev`, el usuario eligió `form` para `typed` (o lo deshizo).
+    /// Solo para el conjunto cerrado de palabras de contexto y con vecina frecuente.
+    ContextChoice {
+        prev: String,
+        typed: String,
+        form: String,
+        undone: bool,
     },
 }
 
@@ -154,6 +178,8 @@ pub struct Engine {
     auto: bool,
     /// Última corrección aún sin resolver (aceptada o deshecha).
     unconfirmed: Option<(String, String, FixKind)>,
+    /// Palabra anterior de la corrección sin resolver, si cuenta como contexto (S13).
+    unconfirmed_prev: Option<String>,
     /// La palabra en curso es una retomada con Retroceso (ya se contó como desconocida).
     resumed: bool,
     signals: Vec<Signal>,
@@ -180,6 +206,7 @@ impl Engine {
             protected: None,
             auto: true,
             unconfirmed: None,
+            unconfirmed_prev: None,
             resumed: false,
             signals: Vec::new(),
             profile: Arc::default(),
@@ -209,11 +236,56 @@ impl Engine {
         self.signals.push(signal);
     }
 
+    /// Palabra anterior (en minúsculas) si `segs[at]` va justo tras «palabra + un espacio» y
+    /// esa palabra es frecuente del léxico: solo así sirve de contexto (y se puede guardar).
+    fn context_before(&self, at: usize) -> Option<String> {
+        const MAX_PREV_RANK: u16 = 3000;
+        if at < 2 {
+            return None;
+        }
+        let (Seg::Word { shown, .. }, Seg::Punct(' ')) =
+            (self.line.segs.get(at - 2)?, self.line.segs.get(at - 1)?)
+        else {
+            return None;
+        };
+        let prev = shown.to_lowercase();
+        self.dictionary
+            .rank(&prev)
+            .is_some_and(|r| r <= MAX_PREV_RANK)
+            .then_some(prev)
+    }
+
+    /// ¿Esta palabra desconocida puede tratarse como typo? Fuera: nombres, palabras del usuario,
+    /// URLs, correos y rutas (un `.` `/` `:` `@` pegado), y mayúsculas a mitad de línea.
+    fn typo_candidate_ok(&self, typed: &str, delimiter: char) -> bool {
+        const GLUE: [char; 6] = ['.', '/', ':', '@', '\\', '_'];
+        if self.profile.knows(typed) || self.dictionary.is_name(typed) {
+            return false;
+        }
+        if GLUE.contains(&delimiter) {
+            return false;
+        }
+        if matches!(self.line.segs.last(), Some(Seg::Punct(c)) if GLUE.contains(c)) {
+            return false;
+        }
+        let capitalized = typed.chars().next().is_some_and(char::is_uppercase);
+        !capitalized || self.line.segs.is_empty()
+    }
+
     /// Resuelve la corrección pendiente: deshecha (`undone`) o aceptada.
     fn resolve(&mut self, undone: bool) {
+        let prev = self.unconfirmed_prev.take();
         let Some((typed, fixed, kind)) = self.unconfirmed.take() else {
             return;
         };
+        if let Some(prev) = prev {
+            self.emit(Signal::ContextChoice {
+                prev,
+                typed: typed.clone(),
+                form: fixed.clone(),
+                undone,
+            });
+        }
         self.emit(if undone {
             Signal::CorrectionUndone { typed, fixed, kind }
         } else {
@@ -363,6 +435,44 @@ impl Engine {
             unknown = false;
         }
         let fixed = fixed.filter(|(f, _)| explicit || !self.profile.is_exception(&typed, f));
+        // Errores de tecleo (S14, opt-in): solo palabras desconocidas, sueltas y en minúscula.
+        let mut typo = false;
+        let fixed = match fixed {
+            None if unknown
+                && self.config.typos == TyposMode::Auto
+                && !explicit
+                && !protected
+                && !resumed
+                && self.auto
+                && self.typo_candidate_ok(&typed, delimiter) =>
+            {
+                match self.dictionary.typo_fix(&typed) {
+                    Some(f) if !self.profile.is_exception(&typed, &f) => {
+                        typo = true;
+                        unknown = false; // no es una palabra propia: es un error
+                        Some((f, Origin::Auto))
+                    }
+                    _ => None,
+                }
+            }
+            other => other,
+        };
+        // Contexto aprendido (S13): `todo esta` → `todo está`, solo con confianza alta.
+        let mut ctx_prev = None;
+        let fixed = match fixed {
+            None if !unknown && self.dictionary.is_context_word(&typed) => self
+                .context_before(self.line.segs.len())
+                .and_then(|prev| {
+                    let form = self.profile.context_fix(&prev, &typed)?;
+                    let form = case_like(&typed, form);
+                    (!self.profile.is_exception(&typed, &form)).then_some((prev, form))
+                })
+                .map(|(prev, form)| {
+                    ctx_prev = Some(prev);
+                    (form, Origin::Context)
+                }),
+            other => other,
+        };
         if unknown && !protected && !resumed {
             self.emit(Signal::UnknownWord {
                 word: typed.clone(),
@@ -384,7 +494,9 @@ impl Engine {
         let mut signal = None;
         let (shown, origin, mut actions) = match fixed {
             Some((fixed, origin)) => {
-                let kind = if origin == Origin::Context {
+                let kind = if typo {
+                    FixKind::Typo
+                } else if origin == Origin::Context {
                     FixKind::Context
                 } else {
                     FixKind::Auto
@@ -427,6 +539,7 @@ impl Engine {
                     by_backspace: true,
                 },
             });
+            self.unconfirmed_prev = if signal.is_some() { ctx_prev } else { None };
             self.unconfirmed = signal;
         }
         self.drop_stale_closers();
@@ -651,7 +764,23 @@ impl Engine {
         };
 
         let mut cycle = self.dictionary.cycle_forms(&typed);
+        if cycle.is_empty()
+            && self.config.typos != TyposMode::Off
+            && matches!(self.dictionary.lookup(&typed), Lookup::Unknown)
+            && !self.dictionary.is_name(&typed)
+            && !self.profile.knows(&typed)
+        {
+            cycle = self.dictionary.typo_suggestions(&typed);
+        }
         self.profile.reorder(&typed, &mut cycle);
+        let prev = if self.dictionary.is_context_word(&typed) {
+            self.context_before(index)
+        } else {
+            None
+        };
+        if let Some(prev) = &prev {
+            self.profile.reorder_in_context(prev, &typed, &mut cycle);
+        }
         cycle.push(typed.clone()); // la escrita siempre cierra el ciclo
         if !cycle.contains(&shown) {
             cycle.insert(0, shown.clone());
@@ -677,8 +806,10 @@ impl Engine {
             after: format!("{next}{trailer}"),
         };
         let previous = self.line.clone();
+        self.unconfirmed_prev = None;
         if next != typed {
             self.unconfirmed = Some((typed.clone(), next.clone(), FixKind::Cycle));
+            self.unconfirmed_prev = prev;
         }
         self.undo = Some(Undo {
             edit,
@@ -846,6 +977,23 @@ fn is_word_char(c: char) -> bool {
     c.is_alphabetic()
 }
 
+/// `form` con la capitalización de `typed` (`ESTA` → `ESTÁ`, `Esta` → `Está`).
+fn case_like(typed: &str, form: &str) -> String {
+    let mut letters = typed.chars().filter(|c| c.is_alphabetic());
+    let first_upper = letters.next().is_some_and(char::is_uppercase);
+    let rest_upper = letters.clone().count() > 0 && letters.all(char::is_uppercase);
+    if first_upper && rest_upper {
+        form.to_uppercase()
+    } else if first_upper {
+        let mut c = form.chars();
+        c.next()
+            .map(|f| f.to_uppercase().chain(c).collect())
+            .unwrap_or_default()
+    } else {
+        form.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,14 +1031,17 @@ mod tests {
     }
 
     const RETRO: EngineConfig = EngineConfig {
+        typos: TyposMode::Off,
         auto_close: false,
         retro_open: true,
     };
     const CLOSE: EngineConfig = EngineConfig {
+        typos: TyposMode::Off,
         auto_close: true,
         retro_open: false,
     };
     const BOTH: EngineConfig = EngineConfig {
+        typos: TyposMode::Off,
         auto_close: true,
         retro_open: true,
     };
@@ -1688,6 +1839,9 @@ mod tests {
                 Signal::CorrectionKept { typed, fixed, .. }
                 | Signal::CorrectionUndone { typed, fixed, .. } => vec![typed, fixed],
                 Signal::UnknownWord { word } => vec![word],
+                Signal::ContextChoice {
+                    prev, typed, form, ..
+                } => vec![prev, typed, form],
             };
             for w in words {
                 assert!(w.chars().all(char::is_alphabetic), "{w:?}");
@@ -1845,6 +1999,209 @@ mod tests {
         assert_eq!(
             crate::sim::run_script(&mut e, "martinez ").text(),
             "Martínez "
+        );
+    }
+
+    // ---- Contexto por bigramas (S13) ----
+    /// Diccionario con `esta/está` y una palabra frecuente `todo` (rango bajo).
+    fn context_engine(auto: bool) -> Engine {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        let dict = Dictionary::from_entries(vec![
+            (
+                "esta".into(),
+                vec![form("está", 20), form("esta", 25), form("estar", 400)],
+            ),
+            ("la".into(), vec![form("la", 5)]),
+            ("todo".into(), vec![form("todo", 30)]),
+            ("zzrara".into(), vec![form("zzrara", 9000)]),
+        ])
+        .unwrap();
+        let mut e = Engine::new(dict);
+        let order = [(
+            "todo".to_string(),
+            "esta".to_string(),
+            "estar".to_string(),
+            4,
+        )];
+        let autos = if auto {
+            vec![("todo".to_string(), "esta".to_string(), "está".to_string())]
+        } else {
+            vec![]
+        };
+        e.set_profile(Arc::new(
+            PersonalProfile::default().with_context(order, autos),
+        ));
+        e
+    }
+
+    #[test]
+    fn el_contexto_cambia_el_orden_del_ciclo_solo_con_esa_vecina() {
+        let mut e = context_engine(false);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "todo esta{ciclar}").text(),
+            "todo estar"
+        );
+        let mut e = context_engine(false);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "la esta{ciclar}").text(),
+            "la está"
+        );
+    }
+
+    #[test]
+    fn el_contexto_autocorrige_solo_con_confianza_y_vecina_correcta() {
+        let mut e = context_engine(true);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "todo esta ").text(),
+            "todo está "
+        );
+        let mut e = context_engine(true);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "la esta ").text(),
+            "la esta "
+        );
+        // Coma entre las dos: no hay contexto.
+        let mut e = context_engine(true);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "todo, esta ").text(),
+            "todo, esta "
+        );
+        // Sin confianza (solo orden): no se autocorrige.
+        let mut e = context_engine(false);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "todo esta ").text(),
+            "todo esta "
+        );
+    }
+
+    #[test]
+    fn el_contexto_se_deshace_y_deja_la_senal() {
+        let mut e = context_engine(true);
+        let screen = crate::sim::run_script(&mut e, "todo esta {deshacer}x");
+        assert_eq!(screen.text(), "todo esta x");
+        let signals = e.drain_signals();
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            Signal::ContextChoice { prev, typed, form, undone: true }
+                if prev == "todo" && typed == "esta" && form == "está"
+        )));
+    }
+
+    #[test]
+    fn ciclar_con_contexto_deja_una_senal_al_confirmar() {
+        let mut e = context_engine(false);
+        crate::sim::run_script(&mut e, "todo esta{ciclar} ");
+        let signals = e.drain_signals();
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            Signal::ContextChoice { prev, form, undone: false, .. }
+                if prev == "todo" && form == "estar"
+        )));
+    }
+
+    #[test]
+    fn una_vecina_rara_no_genera_contexto() {
+        let mut e = context_engine(false);
+        crate::sim::run_script(&mut e, "zzrara esta{ciclar} ");
+        assert!(
+            e.drain_signals()
+                .iter()
+                .all(|s| !matches!(s, Signal::ContextChoice { .. }))
+        );
+    }
+
+    // ---- Errores de tecleo (S14) ----
+    fn typo_engine(mode: TyposMode) -> Engine {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        let dict = Dictionary::from_entries(vec![
+            ("hola".into(), vec![form("hola", 300)]),
+            ("porque".into(), vec![form("porque", 50)]),
+            ("trabajo".into(), vec![form("trabajo", 400)]),
+        ])
+        .unwrap();
+        Engine::with_config(
+            dict,
+            EngineConfig {
+                typos: mode,
+                ..EngineConfig::default()
+            },
+        )
+    }
+
+    #[test]
+    fn typos_apagado_no_cambia_nada() {
+        let mut e = typo_engine(TyposMode::Off);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hoal porqeu ").text(),
+            "hoal porqeu "
+        );
+    }
+
+    #[test]
+    fn typos_auto_corrige_se_deshace_y_no_cuenta_como_desconocida() {
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hoal tarbajo ").text(),
+            "hola trabajo "
+        );
+        assert!(
+            e.drain_signals()
+                .iter()
+                .all(|s| !matches!(s, Signal::UnknownWord { .. }))
+        );
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hoal {deshacer}").text(),
+            "hoal "
+        );
+        let signals = e.drain_signals();
+        assert!(signals.iter().any(|s| matches!(
+            s,
+            Signal::CorrectionUndone { typed, fixed, kind: FixKind::Typo }
+                if typed == "hoal" && fixed == "hola"
+        )));
+    }
+
+    #[test]
+    fn typos_auto_respeta_urls_mayusculas_y_la_excepcion_aprendida() {
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "ver hoal.com ").text(),
+            "ver hoal.com "
+        );
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "ver Hoal ").text(),
+            "ver Hoal "
+        );
+        let mut e = typo_engine(TyposMode::Auto);
+        e.set_profile(Arc::new(PersonalProfile::new(
+            [("hoal".to_string(), "hola".to_string())],
+            [],
+            [],
+        )));
+        assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hoal ");
+    }
+
+    #[test]
+    fn typos_suggest_solo_ofrece_con_el_atajo() {
+        let mut e = typo_engine(TyposMode::Suggest);
+        assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hoal ");
+        let mut e = typo_engine(TyposMode::Suggest);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "porqeu{ciclar}").text(),
+            "porque"
+        );
+        let mut e = typo_engine(TyposMode::Off);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "porqeu{ciclar}").text(),
+            "porqeu"
         );
     }
 }

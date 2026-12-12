@@ -104,7 +104,8 @@ Plan (Opus). Paso 0: comprobar por qué `Martinez` no se corrige en la app (el C
 - **Seguridad:** solo autocorrige sola si es `auto`, lo escrito empieza en mayúscula y la minúscula sin tilde **no** es palabra válida. Si no, solo entra al ciclo (`Tomas`, `Lucia`, `Cesar`); `Rosa`/`Pilar` no se tocan; `jose` en minúscula no se autocorrige.
 - **No hacer:** capitalizar lo tecleado en minúscula desde la lista curada, guardar nombres en `learn.db`, leer el archivo en el hilo del hook, SPARQL en el build, cambiar `.esgdict`, corregir algo que no sean tildes.
 
-### ⬜ S13 · Contexto por bigramas
+### 🟨 S13 · Contexto por bigramas
+_Hecho (falta verificación manual): ver ARQUITECTURA §8.4. Pendiente: S13b (contexto derecho) y lista curada de contexto._
 - Aprender, de la forma elegida al ciclar, qué forma quiere el usuario según la palabra de la **izquierda** (`todo esta` → `está`). El contexto derecho (`esta bien`) queda para S13b (corrección diferida hacia atrás).
 - **Privacidad:** conjunto cerrado de palabras objetivo (claves `ciclo` de `overrides.tsv` + `contexto.tsv`, ~30); la vecina solo se guarda si es frecuente (rango ≤ 3000), en minúscula y pegada por un espacio. Sin hash, sin trigramas, sin hora.
 - **Señal** `Signal::ContextChoice{prev,typed,form,outcome}`; esquema SQLite v2 (`bigrams`, migración 0→1→2, tope 20 000 filas).
@@ -112,7 +113,8 @@ Plan (Opus). Paso 0: comprobar por qué `Martinez` no se corrige en la app (el C
 - **Motor:** `Line::prev_word()`; `PersonalProfile.context`; primero solo ordena el ciclo, luego autocorrige tras `context_auto`. Curada pequeña `contexto.tsv` (`todo esta` → `está`, `a el` → `él`).
 - **No hacer:** corregir hacia atrás, consultar SQLite desde el motor, ampliar el conjunto objetivo a todo el léxico.
 
-### ⬜ S14 · Errores más allá de tildes (opt-in)
+### 🟨 S14 · Errores más allá de tildes (opt-in)
+_Hecho (falta verificación manual): ver ARQUITECTURA §8.5. `[typos] mode`: off (defecto) / suggest / auto. Además: «Reiniciar ESGRAM» en el menú de la bandeja._
 - SymSpell distancia 1 para typos frecuentes (`porqeu → porque`), solo con muy alta confianza.
 - **🏁 Hito v0.5.**
 

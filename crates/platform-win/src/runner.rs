@@ -54,7 +54,10 @@ fn apply(hook: &InputHook, engine: &mut Engine, old: &Config, new: &Config) -> b
     hook.set_hotkeys(&new.hotkeys);
     hook.set_inject_pace(new.inject_pace_ms);
     hook.set_exclusions(new.exclusion_list());
-    if old.retro_open != new.retro_open || old.auto_close != new.auto_close {
+    if old.retro_open != new.retro_open
+        || old.auto_close != new.auto_close
+        || old.typos != new.typos
+    {
         engine.set_config(new.engine_config());
     }
     old.dictionary != new.dictionary

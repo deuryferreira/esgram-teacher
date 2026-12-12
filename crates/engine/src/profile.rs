@@ -10,6 +10,10 @@ pub struct PersonalProfile {
     known: HashSet<String>,
     /// escrita → formas con su saldo (de mayor a menor).
     picks: HashMap<String, Vec<(String, i64)>>,
+    /// (anterior, escrita) → formas elegidas con ese contexto (de más a menos).
+    context_order: HashMap<(String, String), Vec<(String, i64)>>,
+    /// (anterior, escrita) → forma que se autocorrige con ese contexto.
+    context_auto: HashMap<(String, String), String>,
 }
 
 impl PersonalProfile {
@@ -35,11 +39,68 @@ impl PersonalProfile {
                 .collect(),
             known: known.into_iter().map(|w| w.to_lowercase()).collect(),
             picks: by_word,
+            ..Self::default()
         }
     }
 
+    /// Añade lo aprendido por contexto (S13).
+    pub fn with_context(
+        mut self,
+        order: impl IntoIterator<Item = (String, String, String, i64)>,
+        auto: impl IntoIterator<Item = (String, String, String)>,
+    ) -> Self {
+        for (prev, typed, form, balance) in order {
+            self.context_order
+                .entry((prev.to_lowercase(), typed.to_lowercase()))
+                .or_default()
+                .push((form.to_lowercase(), balance));
+        }
+        for forms in self.context_order.values_mut() {
+            forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        for (prev, typed, form) in auto {
+            self.context_auto.insert(
+                (prev.to_lowercase(), typed.to_lowercase()),
+                form.to_lowercase(),
+            );
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.exceptions.is_empty() && self.known.is_empty() && self.picks.is_empty()
+        self.exceptions.is_empty()
+            && self.known.is_empty()
+            && self.picks.is_empty()
+            && self.context_order.is_empty()
+            && self.context_auto.is_empty()
+    }
+
+    /// Forma a la que se autocorrige `typed` cuando va tras `prev` (confianza alta).
+    pub fn context_fix(&self, prev: &str, typed: &str) -> Option<&str> {
+        if self.context_auto.is_empty() {
+            return None;
+        }
+        self.context_auto
+            .get(&(prev.to_lowercase(), typed.to_lowercase()))
+            .map(String::as_str)
+    }
+
+    /// Como `reorder`, pero según la palabra anterior; va después del orden personal, así que
+    /// el contexto manda.
+    pub fn reorder_in_context(&self, prev: &str, typed: &str, forms: &mut [String]) {
+        let Some(ranked) = self
+            .context_order
+            .get(&(prev.to_lowercase(), typed.to_lowercase()))
+        else {
+            return;
+        };
+        let rank = |f: &str| {
+            ranked
+                .iter()
+                .position(|(r, _)| *r == f.to_lowercase())
+                .unwrap_or(usize::MAX)
+        };
+        forms.sort_by_key(|f| rank(f));
     }
 
     /// ¿El usuario rechazó repetidamente corregir `typed` → `fixed`?
@@ -74,6 +135,22 @@ impl PersonalProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contexto_ordena_y_autocorrige() {
+        let p = PersonalProfile::default().with_context(
+            [("todo".into(), "esta".into(), "estar".into(), 3)],
+            [("todo".into(), "esta".into(), "está".into())],
+        );
+        assert!(!p.is_empty());
+        assert_eq!(p.context_fix("Todo", "ESTA"), Some("está"));
+        assert_eq!(p.context_fix("la", "esta"), None);
+        let mut f = vec!["está".to_string(), "estar".to_string()];
+        p.reorder_in_context("todo", "esta", &mut f);
+        assert_eq!(f, ["estar", "está"]);
+        p.reorder_in_context("la", "esta", &mut f);
+        assert_eq!(f, ["estar", "está"]);
+    }
 
     #[test]
     fn vacio_no_cambia_nada() {

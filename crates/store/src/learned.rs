@@ -15,6 +15,12 @@ pub struct Thresholds {
     pub known_min_days: i64,
     /// Orden personal al ciclar.
     pub personal_order: bool,
+    /// Orden del ciclo según la palabra anterior (bigramas).
+    pub context_order: bool,
+    /// Autocorrección según la palabra anterior (bigramas), con confianza alta.
+    pub context_auto: bool,
+    /// Elecciones necesarias (en ≥ 2 días) para autocorregir por contexto.
+    pub context_after: i64,
 }
 
 impl Default for Thresholds {
@@ -24,6 +30,9 @@ impl Default for Thresholds {
             known_after: 3,
             known_min_days: 2,
             personal_order: true,
+            context_order: true,
+            context_auto: true,
+            context_after: 4,
         }
     }
 }
@@ -47,6 +56,17 @@ pub struct UnkRow {
     pub last_ts: i64,
 }
 
+/// Fila de `bigrams`: con la palabra anterior `prev`, `typed` se cambió a `form`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BigramRow {
+    pub prev: String,
+    pub typed: String,
+    pub form: String,
+    pub chosen: i64,
+    pub rejected: i64,
+    pub days: i64,
+}
+
 /// El perfil personal resultante, en forma de datos simples.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Learned {
@@ -56,9 +76,13 @@ pub struct Learned {
     pub known: Vec<String>,
     /// (escrita, forma, saldo): formas que el usuario elige al ciclar, de más a menos.
     pub picks: Vec<(String, String, i64)>,
+    /// (anterior, escrita, forma, saldo): orden del ciclo según el contexto.
+    pub ctx_order: Vec<(String, String, String, i64)>,
+    /// (anterior, escrita, forma): contextos con confianza para autocorregir.
+    pub ctx_auto: Vec<(String, String, String)>,
 }
 
-pub fn derive(corr: &[CorrRow], unk: &[UnkRow], t: &Thresholds) -> Learned {
+pub fn derive(corr: &[CorrRow], unk: &[UnkRow], big: &[BigramRow], t: &Thresholds) -> Learned {
     // (escrita, corregida) → (deshechas auto, aceptadas auto, aceptadas ciclo, deshechas ciclo)
     let mut by_pair: BTreeMap<(&str, &str), [i64; 4]> = BTreeMap::new();
     for r in corr {
@@ -95,7 +119,40 @@ pub fn derive(corr: &[CorrRow], unk: &[UnkRow], t: &Thresholds) -> Learned {
         }
     }
     out.known.sort();
+    derive_context(big, t, &mut out);
     out
+}
+
+fn derive_context(big: &[BigramRow], t: &Thresholds, out: &mut Learned) {
+    let mut by_ctx: BTreeMap<(&str, &str), Vec<&BigramRow>> = BTreeMap::new();
+    for r in big {
+        by_ctx.entry((&r.prev, &r.typed)).or_default().push(r);
+    }
+    for (&(prev, typed), rows) in &by_ctx {
+        let total_chosen: i64 = rows.iter().map(|r| r.chosen).sum();
+        let total_rejected: i64 = rows.iter().map(|r| r.rejected).sum();
+        for r in rows {
+            let balance = r.chosen - r.rejected;
+            if t.context_order && balance >= 2 {
+                out.ctx_order
+                    .push((prev.into(), typed.into(), r.form.clone(), balance));
+            }
+            // Auto: elegida muchas veces, en varios días, casi siempre esta forma y sin que
+            // el usuario la haya deshecho (dos deshacer la apagan para este contexto).
+            if t.context_auto
+                && r.chosen >= t.context_after
+                && r.days >= 2
+                && r.rejected < 2
+                && (r.chosen * 10) >= 9 * (total_chosen + total_rejected)
+            {
+                out.ctx_auto
+                    .push((prev.into(), typed.into(), r.form.clone()));
+            }
+        }
+    }
+    out.ctx_order
+        .sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.cmp(b)));
+    out.ctx_auto.sort();
 }
 
 #[cfg(test)]
@@ -113,7 +170,7 @@ mod tests {
     }
 
     fn d(corr: &[CorrRow], unk: &[UnkRow]) -> Learned {
-        derive(corr, unk, &Thresholds::default())
+        derive(corr, unk, &[], &Thresholds::default())
     }
 
     #[test]
@@ -181,11 +238,66 @@ mod tests {
         let off = derive(
             &rows,
             &[],
+            &[],
             &Thresholds {
                 personal_order: false,
                 ..Thresholds::default()
             },
         );
         assert!(off.picks.is_empty());
+    }
+
+    fn b(prev: &str, typed: &str, form: &str, chosen: i64, rejected: i64, days: i64) -> BigramRow {
+        BigramRow {
+            prev: prev.into(),
+            typed: typed.into(),
+            form: form.into(),
+            chosen,
+            rejected,
+            days,
+        }
+    }
+
+    fn ctx(rows: &[BigramRow]) -> Learned {
+        derive(&[], &[], rows, &Thresholds::default())
+    }
+
+    #[test]
+    fn contexto_orden_con_saldo_y_auto_con_confianza_alta() {
+        assert!(
+            ctx(&[b("todo", "esta", "está", 1, 0, 1)])
+                .ctx_order
+                .is_empty()
+        );
+        let l = ctx(&[b("todo", "esta", "está", 3, 0, 1)]);
+        assert_eq!(l.ctx_order.len(), 1);
+        assert!(l.ctx_auto.is_empty(), "3 elecciones, un día: solo orden");
+        let l = ctx(&[b("todo", "esta", "está", 4, 0, 2)]);
+        assert_eq!(
+            l.ctx_auto,
+            vec![("todo".into(), "esta".into(), "está".into())]
+        );
+        // Cuatro elecciones en un solo día no bastan.
+        assert!(
+            ctx(&[b("todo", "esta", "está", 4, 0, 1)])
+                .ctx_auto
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn contexto_dos_deshacer_o_baja_proporcion_apagan_el_auto() {
+        assert!(
+            ctx(&[b("todo", "esta", "está", 6, 2, 3)])
+                .ctx_auto
+                .is_empty()
+        );
+        // Otra forma muy elegida en el mismo contexto: la proporción baja de 0,9.
+        let l = ctx(&[
+            b("la", "esta", "está", 4, 0, 2),
+            b("la", "esta", "ésta", 1, 0, 1),
+        ]);
+        assert!(l.ctx_auto.is_empty());
+        assert_eq!(l.ctx_order.len(), 1, "solo la forma con saldo >= 2");
     }
 }

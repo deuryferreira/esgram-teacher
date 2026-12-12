@@ -271,6 +271,27 @@ Las señales de §8.1 ahora **se usan**. El store calcula (`esgram_store::derive
 - **Herramientas:** `esgram-cli aprendido` (qué aprendió) y `esgram-cli olvidar <palabra>`. La purga por tope de filas ya no borra primero las excepciones vivas.
 - **No hecho (a propósito):** bigramas (S13), autocorregir por frecuencia, UI del diccionario personal (S15).
 
+### 8.4 Contexto por bigramas (S13)
+
+Aprende **qué forma quiere el usuario según la palabra de la izquierda** (`todo esta` → `está`).
+
+- **Qué se guarda (privacidad):** solo para un conjunto cerrado de palabras (`Dictionary::is_context_word`: pares de tilde diacrítica + reglas `ciclo`) y solo si la vecina es una palabra frecuente del léxico (rango ≤ 3000), pegada por **un solo espacio**. Sin trigramas, sin frases, sin hora (solo el día); `normalize` se aplica de nuevo en el store.
+- **Señal:** `Signal::ContextChoice{prev,typed,form,undone}` cuando se resuelve una forma elegida con el atajo (aceptada) o una autocorrección por contexto (deshecha). Escribir sin tilde no cuenta.
+- **Esquema v2** (`bigrams(prev,typed,form,chosen,rejected,days,last_ts)`; migración 0→1→2 en transacción; un binario v1 vería `TooNew`). Purga: usos únicos de más de 90 días y tope de filas.
+- **Umbrales (`derive`, puro):** orden si `chosen − rejected ≥ 2`; autocorrección solo con `chosen ≥ context_after (4)`, ≥ 2 días, ≥ 90 % de las elecciones del contexto y `rejected < 2` (dos deshacer la apagan; además, `FixKind::Context` alimenta las excepciones de S12).
+- **Motor:** `PersonalProfile::{reorder_in_context, context_fix}`; el contexto manda sobre el orden personal. Todo en memoria, sin disco en el hook. Config `[learning] context_order|context_auto|context_after`. `esgram-cli aprendido` lista los contextos; `olvidar <palabra>` borra los bigramas donde aparece.
+- **No hecho (a propósito):** contexto derecho (`esta bien`) → S13b (corrección hacia atrás); lista curada de contexto (`contexto.tsv`); trigramas.
+
+### 8.5 Errores de tecleo (S14, opt-in)
+
+`[typos] mode = "off" | "suggest" | "auto"` (por defecto `off`).
+
+- **Algoritmo** (`dictionary/src/typos.rs`): sin índices nuevos. Se generan las variantes a distancia 1 de la clave (sin tildes) —transposición, letra repetida o de más (vecina de teclado), sustitución por tecla vecina QWERTY-Latam (incluida `n↔ñ`) y letra omitida— y cada una se busca en el `fst` (<1 µs). Descartados: SymSpell (índice de borrados de decenas de MB y arranque más lento) y `fst::automaton::Levenshtein` (sin transposiciones, DFA por consulta).
+- **Confianza (`auto`):** la palabra debe ser `Unknown`, solo letras, sin tildes tecleadas, en minúscula (o capitalizada solo al inicio de línea), no estar en `nombres`/palabras conocidas/lista «no tocar» (`data/es-419/typos_no_tocar.txt`) ni pegada a `. / : @ \ _`. Candidato único o ≥ 20× más frecuente que el segundo, rango ≤ 20 000 (≤ 5 000 con 4 letras); longitud mínima 4 (transposición, repetida), 5 (sustitución) y 6 (omisión, letra de más). Palabras de 3 letras solo desde `data/es-419/typos.tsv`. La forma final pasa por `lookup` (restaura tildes; si es ambigua, no se corrige).
+- **Motor:** `FixKind::Typo` (código 4 en el store), `Origin::Auto`, se deshace como cualquier corrección y dos deshacer la apagan (S12). Si se corrige, no se emite `UnknownWord`. `suggest`: el texto no cambia; en `cycle_last`, si no hay alternativas y la palabra es desconocida, el atajo ofrece hasta 4 candidatos con reglas laxas (rango ≤ 50 000, alfabeto completo).
+- **Evaluación** (`dictionary/tests/typos_eval.rs`, con el léxico real y 20 000 palabras frecuentes con typos sintéticos): precisión ≈ 99,4 %, cobertura ≈ 61 %. Fallan por ambigüedad real (`mejorr` → `mejor` desde `mejorar`) y se tocan unas 11 palabras frecuentes que RLA-ES no trae (nombres extranjeros). Las frases reales no cambian con `auto` (`frases_reales_con_typos_en_auto`).
+- **No hecho:** distancia 2, corrección de gramática, `typo-eval` como herramienta aparte (el test hace su papel), medición de latencia en release.
+
 ### 7.6 Pausa al inyectar
 
 Las apps con TSF (el Bloc de notas moderno) pierden o repiten caracteres con ráfagas largas de paquetes Unicode en un solo `SendInput`. Ahora cada pulsación va en su propio `SendInput` con una pausa corta (`[engine] inject_pace_ms`, 6 ms por defecto, 0 = ráfaga, máx. 20) y, antes de inyectar, espera 3× esa pausa a que la app procese la última tecla real. Con la cola atrasada el Bloc de notas resolvía los paquetes Unicode como la última tecla (`corazón corazón nnnnnnn` a la tercera corrección). Verificado en el Bloc de notas: el `nnnnnn` de S7 queda resuelto.

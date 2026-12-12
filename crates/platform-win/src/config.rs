@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use esgram_engine::EngineConfig;
+use esgram_engine::{EngineConfig, TyposMode};
 use serde::Deserialize;
 
 use crate::exclusions::ExclusionList;
@@ -45,12 +45,18 @@ style   = "glass"    # "glass" o "minimal"
 [privacy]
 learn = true         # aprende de tus correcciones; guarda solo palabras sueltas, nunca frases
 
+[typos]
+mode = "off"            # errores de tecleo (`porqeu`): "off", "suggest" (solo con el atajo) o "auto"
+
 [learning]
 apply = true            # usa lo aprendido: excepciones, palabras propias y orden al ciclar
 exceptions_after = 2    # deshacer una corrección tantas veces (2..=10) la desactiva
 known_after = 3         # una palabra desconocida vista tantas veces (2..=20) se respeta…
 known_min_days = 2      # …si además se vio en tantos días distintos (1..=30)
 personal_order = true   # al ciclar, primero las formas que sueles elegir
+context_order = true    # y según la palabra anterior (`todo esta` → `está` primero)
+context_auto = true     # autocorrige por contexto solo con confianza muy alta
+context_after = 4       # elecciones (en 2+ días, 3..=20) necesarias para autocorregir
 "#;
 
 /// Plantilla de `nombres.txt` (ver `esgram_dictionary::Names::parse_user`).
@@ -75,6 +81,7 @@ struct RawConfig {
     startup: RawStartup,
     privacy: RawPrivacy,
     learning: RawLearning,
+    typos: RawTypos,
     effects: RawEffects,
 }
 
@@ -110,12 +117,27 @@ pub struct EffectsCfg {
 
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+struct RawTypos {
+    mode: String,
+}
+
+impl Default for RawTypos {
+    fn default() -> Self {
+        Self { mode: "off".into() }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct RawLearning {
     apply: bool,
     exceptions_after: u32,
     known_after: u32,
     known_min_days: u32,
     personal_order: bool,
+    context_order: bool,
+    context_auto: bool,
+    context_after: u32,
 }
 
 impl Default for RawLearning {
@@ -126,6 +148,9 @@ impl Default for RawLearning {
             known_after: 3,
             known_min_days: 2,
             personal_order: true,
+            context_order: true,
+            context_auto: true,
+            context_after: 4,
         }
     }
 }
@@ -138,6 +163,9 @@ pub struct LearningCfg {
     pub known_after: u32,
     pub known_min_days: u32,
     pub personal_order: bool,
+    pub context_order: bool,
+    pub context_auto: bool,
+    pub context_after: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -194,6 +222,7 @@ impl Default for RawConfig {
             startup: RawStartup::default(),
             privacy: RawPrivacy::default(),
             learning: RawLearning::default(),
+            typos: RawTypos::default(),
             effects: RawEffects::default(),
         }
     }
@@ -237,6 +266,7 @@ pub struct Config {
     /// Registrar señales de aprendizaje (solo palabras sueltas).
     pub learn: bool,
     pub learning: LearningCfg,
+    pub typos: TyposMode,
     pub effects: EffectsCfg,
 }
 
@@ -318,11 +348,22 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             "[engine] inject_pace_ms: máximo 20".into(),
         ));
     }
+    let typos = match raw.typos.mode.as_str() {
+        "off" => TyposMode::Off,
+        "suggest" => TyposMode::Suggest,
+        "auto" => TyposMode::Auto,
+        other => {
+            return Err(ConfigError::Invalid(format!(
+                "[typos] mode: «{other}» no existe (usa \"off\", \"suggest\" o \"auto\")"
+            )));
+        }
+    };
     let l = &raw.learning;
     for (name, v, lo, hi) in [
         ("exceptions_after", l.exceptions_after, 2, 10),
         ("known_after", l.known_after, 2, 20),
         ("known_min_days", l.known_min_days, 1, 30),
+        ("context_after", l.context_after, 3, 20),
     ] {
         if !(lo..=hi).contains(&v) {
             return Err(ConfigError::Invalid(format!(
@@ -341,12 +382,16 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         exclusion_remove: raw.exclusions.remove,
         startup: raw.startup.enabled,
         learn: raw.privacy.learn,
+        typos,
         learning: LearningCfg {
             apply: raw.learning.apply,
             exceptions_after: raw.learning.exceptions_after,
             known_after: raw.learning.known_after,
             known_min_days: raw.learning.known_min_days,
             personal_order: raw.learning.personal_order,
+            context_order: raw.learning.context_order,
+            context_auto: raw.learning.context_auto,
+            context_after: raw.learning.context_after,
         },
         effects: EffectsCfg {
             enabled: raw.effects.enabled,
@@ -368,6 +413,7 @@ impl Config {
         EngineConfig {
             auto_close: self.auto_close,
             retro_open: self.retro_open,
+            typos: self.typos,
         }
     }
 
@@ -548,6 +594,24 @@ mod tests {
     }
 
     #[test]
+    fn typos_modo() {
+        assert_eq!(Config::default().typos, TyposMode::Off);
+        assert_eq!(
+            parse("[typos]\nmode = \"auto\"\n").unwrap().typos,
+            TyposMode::Auto
+        );
+        assert_eq!(
+            parse("[typos]\nmode = \"suggest\"\n")
+                .unwrap()
+                .engine_config()
+                .typos,
+            TyposMode::Suggest
+        );
+        assert!(parse("[typos]\nmode = \"si\"\n").is_err());
+        assert!(parse("[typos]\nmodo = \"auto\"\n").is_err());
+    }
+
+    #[test]
     fn aprendizaje_valores_y_rangos() {
         let d = Config::default().learning;
         assert!(d.apply && d.personal_order);
@@ -560,6 +624,9 @@ mod tests {
         assert_eq!(c.learning.exceptions_after, 4);
         assert!(parse("[learning]\nexceptions_after = 1\n").is_err());
         assert!(parse("[learning]\nknown_after = 99\n").is_err());
+        assert!(parse("[learning]\ncontext_after = 2\n").is_err());
+        let c = Config::default().learning;
+        assert!(c.context_order && c.context_auto && c.context_after == 4);
         assert!(parse("[learning]\nnope = 1\n").is_err());
     }
 

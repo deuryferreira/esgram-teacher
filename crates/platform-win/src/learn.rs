@@ -17,6 +17,7 @@ fn kind(k: FixKind) -> Kind {
         FixKind::Auto => Kind::Auto,
         FixKind::Context => Kind::Context,
         FixKind::Cycle => Kind::Cycle,
+        FixKind::Typo => Kind::Typo,
     }
 }
 
@@ -43,6 +44,21 @@ pub fn to_record(signal: Signal) -> Record {
             outcome: Outcome::Undone,
         },
         Signal::UnknownWord { word } => Record::Unknown { word },
+        Signal::ContextChoice {
+            prev,
+            typed,
+            form,
+            undone,
+        } => Record::Context {
+            prev,
+            typed,
+            form,
+            outcome: if undone {
+                Outcome::Undone
+            } else {
+                Outcome::Accepted
+            },
+        },
     }
 }
 
@@ -83,7 +99,7 @@ impl Quarantine {
 
 /// Perfil personal del motor a partir de lo aprendido.
 pub fn to_profile(l: Learned) -> PersonalProfile {
-    PersonalProfile::new(l.exceptions, l.known, l.picks)
+    PersonalProfile::new(l.exceptions, l.known, l.picks).with_context(l.ctx_order, l.ctx_auto)
 }
 
 /// Umbrales del almacén a partir de `[learning]`.
@@ -93,6 +109,9 @@ pub fn thresholds(c: &crate::config::LearningCfg) -> Thresholds {
         known_after: i64::from(c.known_after),
         known_min_days: i64::from(c.known_min_days),
         personal_order: c.personal_order,
+        context_order: c.context_order,
+        context_auto: c.context_auto,
+        context_after: i64::from(c.context_after),
     }
 }
 
@@ -172,7 +191,10 @@ mod tests {
             exceptions: vec![("camion".into(), "camión".into())],
             known: vec!["esgram".into()],
             picks: vec![],
+            ctx_order: vec![],
+            ctx_auto: vec![("todo".into(), "esta".into(), "está".into())],
         });
+        assert_eq!(p.context_fix("todo", "esta"), Some("está"));
         assert!(p.is_exception("camion", "camión") && p.knows("esgram"));
         let t = thresholds(&crate::config::Config::default().learning);
         assert_eq!(t, Thresholds::default());

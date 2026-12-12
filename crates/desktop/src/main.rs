@@ -105,7 +105,31 @@ mod app {
             .ok_or(candidates)
     }
 
+    /// `--restart-after=<pid>`: esta copia es un reinicio; espera (hasta 15 s) a que la anterior
+    /// termine y libere la instancia única y la base de aprendizaje.
+    fn wait_for_previous() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+        };
+        let Some(pid) = std::env::args()
+            .find_map(|a| a.strip_prefix("--restart-after=").map(str::to_owned))
+            .and_then(|p| p.parse::<u32>().ok())
+        else {
+            return;
+        };
+        // SAFETY: se abre un identificador con permiso solo de espera y se cierra siempre.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                WaitForSingleObject(h, 15_000);
+                CloseHandle(h);
+            }
+        }
+    }
+
     pub fn run_app() {
+        wait_for_previous();
         let Some(_instance) = single_instance() else {
             message_box("ESGRAM ya está en ejecución (mira el icono de la bandeja).");
             return;

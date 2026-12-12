@@ -7,7 +7,7 @@
 mod learned;
 mod writer;
 
-pub use learned::{CorrRow, Learned, Thresholds, UnkRow, derive};
+pub use learned::{BigramRow, CorrRow, Learned, Thresholds, UnkRow, derive};
 pub use writer::{Writer, WriterHandle, delete_files};
 
 use rusqlite::{Connection, params};
@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 /// Tope de filas por tabla; al pasarlo se borran las más antiguas hasta el 90 %.
 const MAX_ROWS: i64 = 20_000;
 /// Las palabras desconocidas vistas una sola vez y más viejas que esto se borran.
@@ -26,6 +26,7 @@ pub enum Kind {
     Auto,
     Context,
     Cycle,
+    Typo,
 }
 
 impl Kind {
@@ -34,6 +35,7 @@ impl Kind {
             Kind::Auto => 1,
             Kind::Context => 2,
             Kind::Cycle => 3,
+            Kind::Typo => 4,
         }
     }
 }
@@ -54,6 +56,13 @@ pub enum Record {
     },
     Unknown {
         word: String,
+    },
+    /// Con la palabra anterior `prev`, `typed` se cambió a `form` (S13).
+    Context {
+        prev: String,
+        typed: String,
+        form: String,
+        outcome: Outcome,
     },
 }
 
@@ -207,7 +216,7 @@ impl Store {
         if v > SCHEMA_VERSION {
             return Err(StoreError::TooNew(v));
         }
-        if v == 0 {
+        if v < 1 {
             let tx = self.conn.transaction()?;
             tx.execute_batch(
                 "CREATE TABLE corrections(
@@ -224,6 +233,19 @@ impl Store {
             tx.execute(
                 "INSERT INTO meta(key, value) VALUES('created_day', ?1)",
                 params![today().to_string()],
+            )?;
+            tx.pragma_update(None, "user_version", 1)?;
+            tx.commit()?;
+        }
+        if self.user_version()? < 2 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE bigrams(
+                    prev TEXT NOT NULL, typed TEXT NOT NULL, form TEXT NOT NULL,
+                    chosen INTEGER NOT NULL DEFAULT 0, rejected INTEGER NOT NULL DEFAULT 0,
+                    days INTEGER NOT NULL DEFAULT 1, last_ts INTEGER NOT NULL,
+                    PRIMARY KEY(prev, typed, form)) WITHOUT ROWID;
+                 CREATE INDEX bigrams_ts ON bigrams(last_ts);",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -268,6 +290,36 @@ impl Store {
                            undone = undone + excluded.undone,
                            last_ts = excluded.last_ts",
                         params![typed, fixed, kind.code(), acc, und, day],
+                    )?;
+                    stored += 1;
+                }
+                Record::Context {
+                    prev,
+                    typed,
+                    form,
+                    outcome,
+                } => {
+                    let (Some(prev), Some(typed), Some(form)) =
+                        (normalize(prev, 1), normalize(typed, 2), normalize(form, 2))
+                    else {
+                        continue;
+                    };
+                    if typed == form {
+                        continue;
+                    }
+                    let (c, r) = match outcome {
+                        Outcome::Accepted => (1, 0),
+                        Outcome::Undone => (0, 1),
+                    };
+                    tx.execute(
+                        "INSERT INTO bigrams(prev, typed, form, chosen, rejected, days, last_ts)
+                         VALUES(?1, ?2, ?3, ?4, ?5, 1, ?6)
+                         ON CONFLICT(prev, typed, form) DO UPDATE SET
+                           chosen = chosen + excluded.chosen,
+                           rejected = rejected + excluded.rejected,
+                           days = days + CASE WHEN last_ts != excluded.last_ts THEN 1 ELSE 0 END,
+                           last_ts = excluded.last_ts",
+                        params![prev, typed, form, c, r, day],
                     )?;
                     stored += 1;
                 }
@@ -365,7 +417,22 @@ impl Store {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(derive(&corr, &unk, t))
+        let mut stmt = self
+            .conn
+            .prepare("SELECT prev, typed, form, chosen, rejected, days FROM bigrams")?;
+        let big = stmt
+            .query_map([], |r| {
+                Ok(BigramRow {
+                    prev: r.get(0)?,
+                    typed: r.get(1)?,
+                    form: r.get(2)?,
+                    chosen: r.get(3)?,
+                    rejected: r.get(4)?,
+                    days: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(derive(&corr, &unk, &big, t))
     }
 
     /// Olvida todo lo aprendido de una palabra escrita. Devuelve cuántas filas se borraron.
@@ -379,7 +446,11 @@ impl Store {
             "DELETE FROM unknown_words WHERE lower(word) = ?1",
             params![w],
         )?;
-        Ok(a + b)
+        let c = self.conn.execute(
+            "DELETE FROM bigrams WHERE lower(typed) = ?1 OR lower(prev) = ?1 OR lower(form) = ?1",
+            params![w],
+        )?;
+        Ok(a + b + c)
     }
 
     /// Cambia si el archivo se modificó desde fuera (otro proceso): contador de `data_version`.
@@ -391,8 +462,9 @@ impl Store {
 
     /// Borra todo lo aprendido y compacta el archivo.
     pub fn clear(&mut self) -> Result<()> {
-        self.conn
-            .execute_batch("DELETE FROM corrections; DELETE FROM unknown_words;")?;
+        self.conn.execute_batch(
+            "DELETE FROM corrections; DELETE FROM unknown_words; DELETE FROM bigrams;",
+        )?;
         self.conn.execute_batch("VACUUM")?;
         let _ = self
             .conn
@@ -406,7 +478,17 @@ fn purge_tx(tx: &rusqlite::Transaction<'_>, now_day: i64) -> Result<()> {
         "DELETE FROM unknown_words WHERE count = 1 AND last_ts < ?1",
         params![now_day - UNKNOWN_TTL_DAYS],
     )?;
+    // Un solo uso y más de 90 días: ruido, no costumbre.
+    tx.execute(
+        "DELETE FROM bigrams WHERE chosen + rejected <= 1 AND last_ts < ?1",
+        params![now_day - 90],
+    )?;
     for (table, key, order) in [
+        (
+            "bigrams",
+            "prev, typed, form",
+            "last_ts ASC, chosen + rejected ASC",
+        ),
         (
             "corrections",
             "typed, fixed, kind",
@@ -445,10 +527,10 @@ mod tests {
     #[test]
     fn migracion_idempotente_y_version_nueva_rechazada() {
         let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.user_version().unwrap(), 1);
+        assert_eq!(s.user_version().unwrap(), 2);
         let mut s = s;
         s.migrate().unwrap();
-        assert_eq!(s.user_version().unwrap(), 1);
+        assert_eq!(s.user_version().unwrap(), 2);
         s.conn.pragma_update(None, "user_version", 9).unwrap();
         assert!(matches!(s.migrate(), Err(StoreError::TooNew(9))));
     }
@@ -602,5 +684,59 @@ mod tests {
         s.purge(100).unwrap();
         let l = s.learned(&Thresholds::default()).unwrap();
         assert_eq!(l.exceptions.len(), 1);
+    }
+
+    #[test]
+    fn migra_de_v1_a_v2_sin_perder_datos() {
+        let path = std::env::temp_dir().join(format!("esgram-mig-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE corrections(
+                    typed TEXT NOT NULL, fixed TEXT NOT NULL, kind INTEGER NOT NULL,
+                    accepted INTEGER NOT NULL DEFAULT 0, undone INTEGER NOT NULL DEFAULT 0,
+                    last_ts INTEGER NOT NULL, PRIMARY KEY(typed, fixed, kind)) WITHOUT ROWID;
+                 CREATE TABLE unknown_words(
+                    word TEXT PRIMARY KEY, count INTEGER NOT NULL,
+                    first_ts INTEGER NOT NULL, last_ts INTEGER NOT NULL) WITHOUT ROWID;
+                 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+                 INSERT INTO corrections VALUES('camion','camión',1,3,0,100);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.stats(5).unwrap().corrections, 1);
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bigramas_cuentan_dias_y_olvidar_los_borra() {
+        let mut s = Store::open_in_memory().unwrap();
+        let rec = |o| Record::Context {
+            prev: "todo".into(),
+            typed: "esta".into(),
+            form: "está".into(),
+            outcome: o,
+        };
+        for _ in 0..3 {
+            s.record(&rec(Outcome::Accepted)).unwrap();
+        }
+        s.conn
+            .execute("UPDATE bigrams SET last_ts = last_ts - 1", [])
+            .unwrap();
+        s.record(&rec(Outcome::Accepted)).unwrap();
+        let l = s.learned(&Thresholds::default()).unwrap();
+        assert_eq!(l.ctx_auto.len(), 1, "4 elecciones en 2 días");
+        assert!(s.forget("todo").unwrap() >= 1);
+        assert!(
+            s.learned(&Thresholds::default())
+                .unwrap()
+                .ctx_order
+                .is_empty()
+        );
     }
 }

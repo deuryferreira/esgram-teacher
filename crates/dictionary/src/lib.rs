@@ -6,6 +6,7 @@
 pub mod esgdict;
 pub mod names;
 pub mod overrides;
+pub mod typos;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -56,6 +57,7 @@ pub struct Dictionary {
     index: Index,
     overrides: Overrides,
     names: Names,
+    typos: typos::TypoData,
 }
 
 impl Dictionary {
@@ -71,6 +73,7 @@ impl Dictionary {
             index: Index::from_bytes(bytes).map_err(LoadError::Format)?,
             overrides: Overrides::new(),
             names: Names::new(),
+            typos: typos::TypoData::default(),
         })
     }
 
@@ -124,6 +127,27 @@ impl Dictionary {
     pub fn with_names(mut self, names: Names) -> Self {
         self.names = names;
         self
+    }
+
+    /// Rango de frecuencia de una palabra tal cual (minúscula): menor = más frecuente.
+    pub fn rank(&self, word: &str) -> Option<u16> {
+        let lower = word.to_lowercase();
+        self.forms(word)
+            .iter()
+            .filter(|f| f.text == lower && f.rank != NO_RANK)
+            .map(|f| f.rank)
+            .min()
+    }
+
+    /// Palabras para las que se aprende contexto (S13): conjunto cerrado de pares de tilde
+    /// diacrítica y formas con regla `ciclo`. Nada fuera de él genera bigramas.
+    pub fn is_context_word(&self, word: &str) -> bool {
+        const CLOSED: [&str; 14] = [
+            "el", "tu", "mi", "si", "se", "te", "de", "mas", "aun", "solo", "esta", "estas",
+            "este", "estos",
+        ];
+        let lower = word.to_lowercase();
+        CLOSED.contains(&lower.as_str()) || matches!(self.overrides.get(word), Some(Rule::Cycle(_)))
     }
 
     /// ¿Está en la lista curada de nombres? (no es una palabra «desconocida»).

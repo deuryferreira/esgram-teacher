@@ -158,6 +158,29 @@ fn learned(command: &str, path: &std::path::Path, yes: bool) -> Result<(), Strin
         for (typed, form, n) in &l.picks {
             println!("  {typed} → {form}  (+{n})");
         }
+        println!("Contexto (según la palabra anterior):");
+        if l.ctx_order.is_empty() && l.ctx_auto.is_empty() {
+            println!("  —");
+        }
+        for (prev, typed, form, n) in &l.ctx_order {
+            let auto = l
+                .ctx_auto
+                .iter()
+                .any(|(p, t, f)| p == prev && t == typed && f == form);
+            println!(
+                "  {prev} {typed} → {form}  (+{n}{})",
+                if auto { ", se autocorrige" } else { "" }
+            );
+        }
+        for (prev, typed, form) in &l.ctx_auto {
+            if !l
+                .ctx_order
+                .iter()
+                .any(|(p, t, f, _)| p == prev && t == typed && f == form)
+            {
+                println!("  {prev} {typed} → {form}  (se autocorrige)");
+            }
+        }
         println!("(con los umbrales por defecto; los de tu config.toml pueden variar)");
         return Ok(());
     }

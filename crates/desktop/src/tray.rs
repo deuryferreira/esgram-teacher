@@ -56,6 +56,7 @@ const ID_FOLDER: usize = 3;
 const ID_QUIT: usize = 4;
 const ID_FORGET: usize = 5;
 const ID_NAMES: usize = 6;
+const ID_RESTART: usize = 7;
 const ERROR_ICON_SECS: u64 = 5;
 
 struct App {
@@ -281,6 +282,7 @@ fn show_menu(hwnd: HWND) {
         let folder = wide("Abrir carpeta de configuración");
         let forget = wide("Borrar lo aprendido…");
         let names_label = wide("Editar nombres…");
+        let restart_label = wide("Reiniciar ESGRAM");
         let quit_label = wide("Salir");
         let flags = if is_active() {
             MF_STRING | MF_CHECKED
@@ -294,6 +296,7 @@ fn show_menu(hwnd: HWND) {
         AppendMenuW(menu, MF_STRING, ID_NAMES, names_label.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FORGET, forget.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_RESTART, restart_label.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_QUIT, quit_label.as_ptr());
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
@@ -331,6 +334,7 @@ fn show_menu(hwnd: HWND) {
                 }
             }
             ID_FORGET => forget_learned(hwnd),
+            ID_RESTART => restart(hwnd),
             ID_QUIT => quit(hwnd),
             _ => {}
         }
@@ -357,6 +361,30 @@ fn forget_learned(hwnd: HWND) {
     {
         handle.clear();
         balloon(hwnd, "ESGRAM", "Se borró lo aprendido.", false);
+    }
+}
+
+/// Lanza una copia nueva (que espera a que esta termine) y cierra esta.
+fn restart(hwnd: HWND) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(exe) = std::env::current_exe() else {
+        balloon(
+            hwnd,
+            "ESGRAM",
+            "No se pudo reiniciar: no se encontró el ejecutable.",
+            true,
+        );
+        return;
+    };
+    let started = std::process::Command::new(exe)
+        .arg(format!("--restart-after={}", std::process::id()))
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn();
+    match started {
+        Ok(_) => quit(hwnd),
+        Err(e) => balloon(hwnd, "ESGRAM", &format!("No se pudo reiniciar: {e}"), true),
     }
 }
 

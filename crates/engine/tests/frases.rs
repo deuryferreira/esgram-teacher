@@ -14,6 +14,7 @@ fn repo(path: &str) -> PathBuf {
 }
 
 const OFF: EngineConfig = EngineConfig {
+    typos: esgram_engine::TyposMode::Off,
     auto_close: false,
     retro_open: false,
 };
@@ -67,6 +68,7 @@ fn frases_apertura_retroactiva() {
     run_suite(
         "frases_retro.tsv",
         EngineConfig {
+            typos: esgram_engine::TyposMode::Off,
             retro_open: true,
             ..OFF
         },
@@ -78,6 +80,7 @@ fn frases_autocierre() {
     run_suite(
         "frases_autocierre.tsv",
         EngineConfig {
+            typos: esgram_engine::TyposMode::Off,
             auto_close: true,
             ..OFF
         },
@@ -89,8 +92,21 @@ fn frases_ambas_opciones() {
     run_suite(
         "frases_ambas.tsv",
         EngineConfig {
+            typos: esgram_engine::TyposMode::Off,
             auto_close: true,
             retro_open: true,
+        },
+    );
+}
+
+/// Con los typos en `auto` las frases reales no cambian: sin falsos positivos en lo cotidiano.
+#[test]
+fn frases_reales_con_typos_en_auto() {
+    run_suite(
+        "frases.tsv",
+        EngineConfig {
+            typos: esgram_engine::TyposMode::Auto,
+            ..OFF
         },
     );
 }
