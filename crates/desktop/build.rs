@@ -18,6 +18,7 @@ fn main() {
         res.set_icon("../../brand/icons/icon.ico");
         res.set_manifest(MANIFEST);
         res.set("ProductName", "ESGRAM");
+        res.set("LegalCopyright", "© Deury Ferreira. MIT OR Apache-2.0");
         res.set("FileDescription", "ESGRAM: corrector de tildes");
         if let Err(e) = res.compile() {
             // Sin el SDK de Windows el programa sigue funcionando, solo sin icono en el .exe.

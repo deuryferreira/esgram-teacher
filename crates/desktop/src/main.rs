@@ -128,7 +128,55 @@ mod app {
         }
     }
 
+    /// `--quit`: pide a la instancia en ejecución que termine (la usa el instalador) y espera
+    /// hasta 10 s a que libere la instancia única. Sin instancia, no hace nada.
+    fn quit_running() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+        let class: Vec<u16> = "ESGRAM_TRAY\0".encode_utf16().collect();
+        // SAFETY: cadena UTF-16 terminada en nul; el HWND se usa al momento.
+        unsafe {
+            let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+            if !hwnd.is_null() {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+        for _ in 0..100 {
+            if !esgram_platform_win::is_running() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// `--autostart-on`: lo usa el instalador. Crea `config.toml` si falta y deja
+    /// `[startup] enabled = true`; la clave Run la escribe luego `autostart::sync` al arrancar.
+    fn enable_autostart() {
+        use esgram_platform_win::config_edit::{self, Change, Value};
+        let path = paths::config_path();
+        let _ = load_config(&path); // crea la plantilla si no existe
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let patch = [Change {
+            path: vec!["startup".into(), "enabled".into()],
+            value: Value::Bool(true),
+        }];
+        if let Ok(new) = config_edit::apply_patch(&text, &patch)
+            && new != text
+        {
+            let _ = std::fs::write(&path, new);
+        }
+    }
+
     pub fn run_app() {
+        if std::env::args().any(|a| a == "--autostart-on") {
+            enable_autostart();
+            return;
+        }
+        if std::env::args().any(|a| a == "--quit") {
+            quit_running();
+            return;
+        }
         wait_for_previous();
         let Some(_instance) = single_instance() else {
             message_box("ESGRAM ya está en ejecución (mira el icono de la bandeja).");

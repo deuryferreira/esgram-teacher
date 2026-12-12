@@ -6,3 +6,4 @@ app/gen/
 .idea/
 .vscode/
 /graphify-out/
+/dist/

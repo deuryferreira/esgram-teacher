@@ -10,7 +10,7 @@ name = "esgram-dict"
 path = "src/main.rs"
 
 [dependencies]
-esgram-dictionary = { version = "0.1.0", path = "../dictionary" }
+esgram-dictionary.workspace = true
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.10"
 toml = "0.8"

@@ -127,8 +127,14 @@ El contrato es `config.toml`: la ventana (`esgram-settings.exe`, otro proceso) l
 - ✅ **S15c · Aprendizaje y privacidad + Diccionario personal** (`nombres.txt`, lo aprendido con «Olvidar» y «Borrar todo»).
 - ✅ **S15d · Estadísticas**, aviso «ESGRAM no está en ejecución», documentación de build.
 
-### ⬜ S16 · Feedback visual e instalador
-- Indicador discreto de corrección (toast/overlay), instalador MSI, firma de código (evaluar).
+### 🟨 S16 · Instalador y v1.0
+Plan (Inno Setup 6, instalación por usuario sin admin; el MSI de Tauri no sirve porque el residente es `esgram.exe`). El instalador nunca escribe la clave Run (la gestiona `autostart::sync`) ni borra `%APPDATA%\esgram`.
+- ✅ **S16a · Versión 1.0.0** única en `[workspace.package]` (y `tauri.conf.json`), recurso de versión y copyright en `esgram.exe`.
+- ✅ **S16b · `esgram --quit`**: pide cerrar la instancia viva (WM_CLOSE a `ESGRAM_TRAY`) y espera ≤ 10 s; sin instancia sale con 0.
+- ✅ **S16c · `installer/esgram.iss`**: compila (`dist\ESGRAM-1.0.0-setup.exe`, 9 MB). Probado en carpeta temporal: instala sin admin, actualiza encima cerrando el residente, desinstala sin restos y conserva `%APPDATA%\esgram`.
+- ✅ **S16d · Inicio automático desde el instalador**: casilla opcional que ejecuta `esgram --autostart-on` (crea `config.toml` si falta y deja `[startup] enabled = true`); la clave Run la sigue escribiendo `autostart::sync`. Probado con un `%APPDATA%` aislado.
+- 🟨 **S16e · `scripts\release.ps1`**: verifica versión (Cargo = Tauri), tests, compila, regenera el diccionario (determinista, sha256 fijado en `data/es-419/esgdict.sha256`), compila el instalador y escribe `dist\SHA256SUMS.txt`. Sintaxis comprobada; falta una ejecución completa (la política de scripts de PowerShell lo impide aquí).
+- ✅ **S16f · README de usuario, CHANGELOG y `docs/CHECKLIST-v1.md`.** Firma de código: se omite en v1.0 (README documenta SmartScreen). Falta completar la checklist manual y etiquetar `v1.0.0`.
 - **🏁 Hito v1.0.**
 
 ## Fase 5 — Inglés y multilenguaje
