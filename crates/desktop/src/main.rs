@@ -1,0 +1,150 @@
+//! ESGRAM residente: corrector con icono en la bandeja (sin consola). El corrector corre en
+//! un hilo propio; este hilo atiende la bandeja y recarga `config.toml`.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(windows)]
+mod autostart;
+#[cfg(windows)]
+mod icon;
+#[cfg(windows)]
+mod paths;
+#[cfg(windows)]
+mod tray;
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("esgram solo funciona en Windows");
+}
+
+#[cfg(windows)]
+fn main() {
+    app::run_app();
+}
+
+#[cfg(windows)]
+mod app {
+    use std::path::{Path, PathBuf};
+    use std::ptr::null_mut;
+    use std::sync::mpsc::channel;
+
+    use esgram_dictionary::{Dictionary, Overrides};
+    use esgram_engine::Engine;
+    use esgram_platform_win::config::{self, Config, DEFAULT_TOML};
+    use esgram_platform_win::runner::{Notice, run};
+    use esgram_platform_win::{disable_gate, single_instance, start, wake};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+    use crate::{autostart, paths, tray};
+
+    fn message_box(text: &str) {
+        let t: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let c: Vec<u16> = "ESGRAM".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: cadenas UTF-16 terminadas en nul vigentes durante la llamada.
+        unsafe { MessageBoxW(null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | MB_ICONERROR) };
+    }
+
+    /// Lee la config; si no existe la crea con la plantilla. Si es inválida, usa los valores
+    /// por defecto y devuelve el error para avisar.
+    fn load_config(path: &Path) -> (Config, Option<String>) {
+        if !path.exists() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, DEFAULT_TOML.as_bytes()));
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => match config::parse(&text) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(e.to_string())),
+            },
+            Err(e) => (Config::default(), Some(format!("no se pudo leer: {e}"))),
+        }
+    }
+
+    fn find_dictionary(config: &Config, config_dir: &Path) -> Result<PathBuf, Vec<PathBuf>> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        let candidates = config.dictionary_candidates(&exe_dir, config_dir);
+        candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .ok_or(candidates)
+    }
+
+    pub fn run_app() {
+        let Some(_instance) = single_instance() else {
+            message_box("ESGRAM ya está en ejecución (mira el icono de la bandeja).");
+            return;
+        };
+        std::panic::set_hook(Box::new(|info| {
+            disable_gate(); // un fallo nunca debe dejar el teclado retenido
+            message_box(&format!("ESGRAM se detuvo por un error interno:\n{info}"));
+        }));
+
+        let config_path = paths::config_path();
+        let config_dir = paths::config_dir();
+        let (config, config_error) = load_config(&config_path);
+
+        let dict_path = match find_dictionary(&config, &config_dir) {
+            Ok(p) => p,
+            Err(tried) => {
+                let list: Vec<String> = tried.iter().map(|p| p.display().to_string()).collect();
+                message_box(&format!(
+                    "No se encontró el diccionario es-419.esgdict.\nRutas probadas:\n{}",
+                    list.join("\n")
+                ));
+                return;
+            }
+        };
+        let dictionary = match Dictionary::load(&dict_path) {
+            Ok(d) => d.with_overrides(Overrides::builtin_es_419()),
+            Err(e) => {
+                message_box(&format!("No se pudo cargar {}:\n{e}", dict_path.display()));
+                return;
+            }
+        };
+        let engine = Engine::with_config(dictionary, config.engine_config());
+        let hook = match start() {
+            Ok(h) => h,
+            Err(e) => {
+                message_box(&format!("No se pudo instalar el hook de teclado: {e}"));
+                return;
+            }
+        };
+
+        if let Ok(exe) = std::env::current_exe() {
+            autostart::sync(config.startup, &exe);
+        }
+
+        let (tx, rx) = channel();
+        let hwnd = tray::create(tx, config.clone(), config_path, config_error);
+
+        let runner = std::thread::spawn(move || {
+            run(hook, engine, config, rx, false, |n| {
+                let code = match n {
+                    Notice::Toggled(true) => tray::NOTICE_ON,
+                    Notice::Toggled(false) => tray::NOTICE_OFF,
+                    Notice::Failsafe => tray::NOTICE_FAILSAFE,
+                    Notice::InjectFailed(_) => tray::NOTICE_INJECT_FAILED,
+                    Notice::NeedsRestart => tray::NOTICE_RESTART,
+                };
+                tray::post(hwnd, tray::WM_NOTICE, code);
+            });
+            tray::post(hwnd, tray::WM_DIED, 0);
+        });
+
+        tray::message_loop();
+
+        // Salida limpia: el teclado vuelve a la normalidad, se detiene el corrector.
+        disable_gate();
+        wake();
+        let _ = runner.join();
+    }
+}

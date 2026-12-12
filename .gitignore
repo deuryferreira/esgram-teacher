@@ -5,3 +5,4 @@ app/gen/
 *.pdb
 .idea/
 .vscode/
+/graphify-out/

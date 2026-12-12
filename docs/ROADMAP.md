@@ -43,32 +43,33 @@ Leyenda: ⬜ pendiente · 🟨 en curso · ✅ hecho
 - Modo apertura retroactiva (`como estas?` → `¿cómo estás?`) solo con buffer confiable.
 - **Demo:** tests de ambos modos + casos de buffer invalidado (no hace nada).
 
-### ⬜ S5 · Deshacer en el motor
+### ✅ S5 · Deshacer en el motor
 - `Command::UndoLast` y "Retroceso inmediato deshace la autocorrección".
 - **Demo:** tests de ida y vuelta (`accion␣` → `acción␣` → Retroceso → `accion`).
 
 ## Fase 2 — Windows, MVP usable a diario
 
-### ⬜ S6 · Hook de solo lectura
+### ✅ S6 · Hook de solo lectura
 - `WH_KEYBOARD_LL` + `ToUnicodeEx` con flag `0x4` (teclas muertas intactas).
 - `WH_MOUSE_LL` y cambio de foco → `Reset`.
 - **Demo:** binario de consola que imprime las palabras que escribes en el Bloc de notas, sin romper `´ + a = á`.
 
-### ⬜ S7 · Primera corrección real
+### 🟨 S7 · Primera corrección real (implementada; verificación manual parcial)
 - Ejecutor de `EditAction` con `SendInput` Unicode; ignorar eventos propios.
 - Callback del hook solo encola; procesamiento en hilo aparte.
 - **Demo:** escribir `accion ` en el Bloc de notas, Word, navegador y WhatsApp Desktop → `acción `.
+- **Abierto:** al escribir `accion accion` rápido en el Bloc de notas apareció `nnnnnn` (sospecha: tecla retenida/repetida o fallo del Bloc de notas; la inyección Unicode suelta se comprobó bien). No reproducido con `--verbose`. Repetir en Word/Chrome/WhatsApp antes de dar S7 por cerrada.
 
-### ⬜ S8 · Atajos globales
+### ✅ S8 · Atajos globales
 - Ciclar/corregir, deshacer, activar/desactivar (ver atajos propuestos en ARQUITECTURA §7).
 - **Demo:** los tres atajos funcionando en dos apps distintas.
 
-### ⬜ S9 · Exclusiones y seguridad
+### ✅ S9 · Exclusiones y seguridad
 - Detección del `.exe` en primer plano + lista de exclusión (con valores por defecto).
 - Campos de contraseña vía UI Automation → nunca actuar.
 - **Demo:** no corrige en Windows Terminal ni en un campo de contraseña del navegador.
 
-### ⬜ S10 · Bandeja + config persistente
+### 🟨 S10 · Bandeja + config persistente (implementada; falta verificación manual)
 - `tray-icon`: activar/desactivar, abrir config, salir. Icono cambia según estado.
 - `config.toml` en `%APPDATA%\esgram\` con recarga al guardar.
 - Inicio con Windows (opcional).

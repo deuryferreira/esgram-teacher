@@ -1,0 +1,37 @@
+[package]
+name = "esgram-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ESGRAM: programa residente con icono en la bandeja (Windows)"
+
+[[bin]]
+name = "esgram"
+path = "src/main.rs"
+
+[dependencies]
+esgram-engine.workspace = true
+esgram-dictionary.workspace = true
+esgram-platform-win = { path = "../platform-win" }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[lints.rust]
+unsafe_code = "allow" # FFI con la API de Windows (bandeja, registro)
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

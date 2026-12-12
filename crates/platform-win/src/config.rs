@@ -1,0 +1,365 @@
+//! `config.toml` (puro): valores por defecto, lectura, validación y recarga (S10).
+//! Una configuración inválida nunca se aplica: se conserva la anterior y se avisa.
+
+use std::path::{Path, PathBuf};
+
+use esgram_engine::EngineConfig;
+use serde::Deserialize;
+
+use crate::exclusions::ExclusionList;
+use crate::hotkeys::{self, Hotkey, HotkeyAction};
+
+pub const VERSION: u32 = 1;
+pub const LANGUAGE: &str = "es-419";
+pub const DICTIONARY_FILE: &str = "es-419.esgdict";
+
+/// Plantilla con comentarios que se escribe la primera vez (y solo si el archivo no existe).
+pub const DEFAULT_TOML: &str = r#"# ESGRAM: este archivo se recarga solo al guardarlo.
+# Borra el archivo para volver a los valores de fábrica.
+version = 1
+language = "es-419"
+# dictionary = 'C:\ruta\es-419.esgdict'   # por defecto se busca junto al programa
+
+[engine]
+autocorrect = true   # estado al iniciar
+retro_open  = true   # «?» o «!» sin apertura añade «¿» o «¡» al inicio de la oración
+auto_close  = false  # «¿» o «¡» inserta también el cierre
+
+[hotkeys]            # "" desactiva un atajo; Ctrl+Alt no se permite (es AltGr)
+correct = "Ctrl+Shift+Space"
+undo    = "Ctrl+Shift+Backspace"
+toggle  = "Ctrl+Shift+F9"
+
+[exclusions]
+apps   = []          # se suman a las de fábrica, p. ej. ["code.exe"]
+remove = []          # quita de las de fábrica, p. ej. ["conhost.exe"]
+
+[startup]
+enabled = false      # iniciar con Windows
+"#;
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawConfig {
+    version: u32,
+    language: String,
+    dictionary: Option<PathBuf>,
+    engine: RawEngine,
+    hotkeys: RawHotkeys,
+    exclusions: RawExclusions,
+    startup: RawStartup,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawEngine {
+    autocorrect: bool,
+    retro_open: bool,
+    auto_close: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawHotkeys {
+    correct: String,
+    undo: String,
+    toggle: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawExclusions {
+    apps: Vec<String>,
+    remove: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawStartup {
+    enabled: bool,
+}
+
+impl Default for RawConfig {
+    fn default() -> Self {
+        Self {
+            version: VERSION,
+            language: LANGUAGE.into(),
+            dictionary: None,
+            engine: RawEngine::default(),
+            hotkeys: RawHotkeys::default(),
+            exclusions: RawExclusions::default(),
+            startup: RawStartup::default(),
+        }
+    }
+}
+
+impl Default for RawEngine {
+    fn default() -> Self {
+        Self {
+            autocorrect: true,
+            retro_open: true,
+            auto_close: false,
+        }
+    }
+}
+
+impl Default for RawHotkeys {
+    fn default() -> Self {
+        Self {
+            correct: "Ctrl+Shift+Space".into(),
+            undo: "Ctrl+Shift+Backspace".into(),
+            toggle: "Ctrl+Shift+F9".into(),
+        }
+    }
+}
+
+/// Configuración ya validada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub dictionary: Option<PathBuf>,
+    pub autocorrect: bool,
+    pub retro_open: bool,
+    pub auto_close: bool,
+    /// Atajos activos (los desactivados con `""` no aparecen).
+    pub hotkeys: Vec<Hotkey>,
+    pub exclusion_apps: Vec<String>,
+    pub exclusion_remove: Vec<String>,
+    pub startup: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        validate(RawConfig::default()).expect("los valores por defecto son válidos")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Error de sintaxis o de campo desconocido (el texto incluye la línea).
+    Syntax(String),
+    Invalid(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Syntax(m) | ConfigError::Invalid(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+pub fn parse(text: &str) -> Result<Config, ConfigError> {
+    let raw: RawConfig = toml::from_str(text).map_err(|e| {
+        let line = e
+            .span()
+            .map(|s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+        let msg = e.message().to_string();
+        ConfigError::Syntax(match line {
+            Some(l) => format!("línea {l}: {msg}"),
+            None => msg,
+        })
+    })?;
+    validate(raw)
+}
+
+fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
+    if raw.version != VERSION {
+        return Err(ConfigError::Invalid(format!(
+            "version = {} no es compatible (se esperaba {VERSION})",
+            raw.version
+        )));
+    }
+    if raw.language != LANGUAGE {
+        return Err(ConfigError::Invalid(format!(
+            "language = «{}» no está disponible todavía (solo «{LANGUAGE}»)",
+            raw.language
+        )));
+    }
+    let mut table: Vec<Hotkey> = Vec::new();
+    for (name, text, action) in [
+        (
+            "correct",
+            &raw.hotkeys.correct,
+            HotkeyAction::CorrectOrCycle,
+        ),
+        ("undo", &raw.hotkeys.undo, HotkeyAction::Undo),
+        ("toggle", &raw.hotkeys.toggle, HotkeyAction::Toggle),
+    ] {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let h = hotkeys::parse(text, action)
+            .map_err(|e| ConfigError::Invalid(format!("[hotkeys] {name}: {e}")))?;
+        if let Some(other) = table.iter().find(|o| o.vk == h.vk && o.mods == h.mods) {
+            return Err(ConfigError::Invalid(format!(
+                "[hotkeys] {name}: «{text}» ya lo usa otra acción ({})",
+                hotkeys::format(other)
+            )));
+        }
+        table.push(h);
+    }
+    Ok(Config {
+        dictionary: raw.dictionary,
+        autocorrect: raw.engine.autocorrect,
+        retro_open: raw.engine.retro_open,
+        auto_close: raw.engine.auto_close,
+        hotkeys: table,
+        exclusion_apps: raw.exclusions.apps,
+        exclusion_remove: raw.exclusions.remove,
+        startup: raw.startup.enabled,
+    })
+}
+
+impl Config {
+    pub fn engine_config(&self) -> EngineConfig {
+        EngineConfig {
+            auto_close: self.auto_close,
+            retro_open: self.retro_open,
+        }
+    }
+
+    /// Las de fábrica, más `apps`, menos `remove`.
+    pub fn exclusion_list(&self) -> ExclusionList {
+        let mut list = ExclusionList::defaults();
+        for app in &self.exclusion_apps {
+            list.insert(app);
+        }
+        for app in &self.exclusion_remove {
+            list.remove(app);
+        }
+        list
+    }
+
+    /// Dónde buscar el diccionario, por orden. Una ruta relativa de la config cuelga de
+    /// `config_dir`; los últimos candidatos son para desarrollo (`data/build` junto al código).
+    pub fn dictionary_candidates(&self, exe_dir: &Path, config_dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(p) = &self.dictionary {
+            out.push(if p.is_absolute() {
+                p.clone()
+            } else {
+                config_dir.join(p)
+            });
+        }
+        out.push(exe_dir.join(DICTIONARY_FILE));
+        out.push(config_dir.join(DICTIONARY_FILE));
+        for dir in exe_dir.ancestors().take(5) {
+            out.push(dir.join("data").join("build").join(DICTIONARY_FILE));
+        }
+        out
+    }
+}
+
+/// Detección pura de cambios del archivo: pide recargar solo cuando (fecha, tamaño) cambió
+/// respecto a lo ya aplicado **y** se repite en dos lecturas seguidas (no está a medio escribir).
+#[derive(Debug, Default)]
+pub struct ReloadState {
+    applied: Option<(u64, u64)>,
+    seen: Option<(u64, u64)>,
+}
+
+impl ReloadState {
+    /// Registra lo que ya está aplicado (p. ej. tras el arranque).
+    pub fn mark_applied(&mut self, stamp: Option<(u64, u64)>) {
+        self.applied = stamp;
+        self.seen = stamp;
+    }
+
+    pub fn tick(&mut self, stamp: Option<(u64, u64)>) -> bool {
+        let stable = stamp == self.seen;
+        self.seen = stamp;
+        if stable && stamp.is_some() && stamp != self.applied {
+            self.applied = stamp;
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn la_plantilla_es_la_configuracion_por_defecto() {
+        assert_eq!(parse(DEFAULT_TOML).unwrap(), Config::default());
+        assert_eq!(parse("").unwrap(), Config::default());
+        assert_eq!(Config::default().hotkeys.len(), 3);
+    }
+
+    #[test]
+    fn claves_desconocidas_y_sintaxis_dan_error_con_linea() {
+        let e = parse("version = 1\n[engine]\nretro_opne = true\n").unwrap_err();
+        assert!(
+            matches!(&e, ConfigError::Syntax(m) if m.contains("línea 3")),
+            "{e}"
+        );
+        assert!(parse("[engine\n").is_err());
+    }
+
+    #[test]
+    fn version_e_idioma_se_validan() {
+        assert!(matches!(parse("version = 2"), Err(ConfigError::Invalid(_))));
+        assert!(matches!(
+            parse("language = \"en\""),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn atajos_invalidos_duplicados_y_desactivados() {
+        let e = parse("[hotkeys]\nundo = \"Ctrl+Alt+Q\"\n").unwrap_err();
+        assert!(
+            e.to_string().contains("AltGr") || e.to_string().contains("Ctrl+Alt"),
+            "{e}"
+        );
+        let dup = parse("[hotkeys]\nundo = \"Ctrl+Shift+Space\"\n").unwrap_err();
+        assert!(dup.to_string().contains("ya lo usa"), "{dup}");
+        let off = parse("[hotkeys]\nundo = \"\"\n").unwrap();
+        assert_eq!(off.hotkeys.len(), 2);
+        assert!(off.hotkeys.iter().all(|h| h.action != HotkeyAction::Undo));
+    }
+
+    #[test]
+    fn exclusiones_suman_y_quitan_sobre_las_de_fabrica() {
+        let c = parse("[exclusions]\napps = [\"Code\"]\nremove = [\"conhost.exe\"]\n").unwrap();
+        let l = c.exclusion_list();
+        assert!(l.matches("code.exe"));
+        assert!(!l.matches("conhost.exe"));
+        assert!(l.matches("cmd.exe"));
+    }
+
+    #[test]
+    fn candidatos_de_diccionario_en_orden() {
+        let c = parse("dictionary = \"mi.esgdict\"\n").unwrap();
+        let exe = Path::new("C:/app/target/debug");
+        let cfg = Path::new("C:/cfg");
+        let v = c.dictionary_candidates(exe, cfg);
+        assert_eq!(v[0], cfg.join("mi.esgdict"));
+        assert_eq!(v[1], exe.join(DICTIONARY_FILE));
+        assert_eq!(v[2], cfg.join(DICTIONARY_FILE));
+        assert!(
+            v[3..]
+                .iter()
+                .all(|p| p.ends_with("data/build/es-419.esgdict")
+                    || p.ends_with(r"data\build\es-419.esgdict"))
+        );
+        let sin = Config::default().dictionary_candidates(exe, cfg);
+        assert_eq!(sin[0], exe.join(DICTIONARY_FILE));
+    }
+
+    #[test]
+    fn recarga_solo_cuando_cambia_y_se_estabiliza() {
+        let mut r = ReloadState::default();
+        r.mark_applied(Some((10, 100)));
+        assert!(!r.tick(Some((10, 100)))); // sin cambios
+        assert!(!r.tick(Some((20, 120)))); // cambió: aún puede estar escribiéndose
+        assert!(!r.tick(Some((20, 130)))); // sigue cambiando
+        assert!(r.tick(Some((20, 130)))); // estable: recargar
+        assert!(!r.tick(Some((20, 130)))); // ya aplicado
+        assert!(!r.tick(None)); // archivo desaparecido: no pasa nada
+        assert!(!r.tick(None));
+    }
+}

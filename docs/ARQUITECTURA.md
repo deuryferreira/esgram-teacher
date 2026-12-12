@@ -147,6 +147,16 @@ Dos opciones independientes en `EngineConfig` (ambas **apagadas** en `Engine::ne
 
 **Para Windows (S7):** `CursorLeft(n)`/`Delete(n)` = n pares VK_LEFT/VK_DELETE en un solo `SendInput` con marca `dwExtraInfo`; soltar Shift antes. Una reescritura de 160 caracteres son ~640 eventos: medir parpadeo en Electron. Apps donde el autocierre puede romperse: Excel, terminales, editores con autopares, Word (autocorrección propia) → sugerir excluirlas. `last_edit()` guarda `before/after` para deshacer (S5).
 
+### 6.1 Deshacer (S5)
+
+Un solo nivel: `undo: Option<Undo>` se toma al llegar cualquier tecla o comando, así que solo vale para la acción inmediatamente siguiente a la edición del motor (`last_edit()` expone el `Edit{before, after}`). Cada `Undo` guarda la línea que quedará tras deshacer.
+
+- **`Command::UndoLast`:** `Backspace(len(after))` + `Insert(before)`; la palabra queda con `Origin::Undone`. En el autocierre emite `Delete(1)` (el `?` está a la derecha del cursor). Sin edición reciente no hace nada, y un segundo `UndoLast` tampoco (no hay rehacer).
+- **Retroceso inmediato** tras una autocorrección, corrección de contexto o apertura retroactiva (`accion␣` → `acción␣` → Retroceso → `accion|`): el Retroceso del usuario ya borró el delimitador, así que el motor emite `Backspace(len(after)-1)` + `Insert(before sin delimitador)`; el espacio no se repone. El ciclado y el autocierre **no** se deshacen con Retroceso.
+- **No volver a corregir:** `Origin::Undone` se respeta en la apertura retroactiva, y `protected` evita que la palabra retomada con Retroceso (`accion␣` → Retroceso×2 → `n`) se autocorrija otra vez al cerrarla igual. El atajo de ciclado sí puede volver a aplicarla.
+- **Trampa:** tras deshacer con Retroceso la palabra se queda en la línea (no se "reanuda" como palabra en curso); si no, el siguiente espacio la corregiría de nuevo.
+- **Pendiente (S11):** "corrección deshecha" será una señal de aprendizaje; exponer un evento `Undone(Edit)`.
+
 ## 7. Integración con Windows (platform-win)
 
 | Necesidad | API | Notas / trampas |
@@ -169,6 +179,53 @@ Invalidación del buffer (`InputEvent::Reset`): clic de mouse (hook `WH_MOUSE_LL
 
 **Exclusiones por defecto:** terminales (`WindowsTerminal.exe`, `cmd.exe`, `powershell.exe`, `pwsh.exe`), gestores de contraseñas, y una lista editable. Los editores de código (VS Code, JetBrains) quedan a decisión del usuario.
 
+### 7.1 Implementación del hook (S6)
+
+`crates/platform-win`: lógica **pura** (`keys`, `mods`, `dead`, `translate`, `echo`; probada sin Windows) y FFI fina (`ffi/`, con `windows-sys`). Un hilo instala `WH_KEYBOARD_LL`, `WH_MOUSE_LL` y `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` y bombea mensajes; los callbacks solo encolan un `RawEvent` (canal sin límite) y siempre llaman a `CallNextHookEx` (solo lectura). `InputHook::recv()` traduce en el hilo consumidor.
+
+- **Teclas muertas:** `ToUnicodeEx` se llama **una vez por pulsación y siempre con flag 0x4**, así el sistema no consume la tecla muerta de la app destino. Con ese flag Windows no compone, por lo que la composición (`´`+`a`=`á`) es nuestra (`dead::compose`). Un Shift entre la muerta y la letra no la cancela (`´`, Shift+a = `Á`).
+- **AltGr:** llega como Ctrl falso + Alt derecho; atajo = Ctrl XOR Alt (más Win), así AltGr+Q sigue dando `@`.
+- **Qué resetea:** atajos, Tab, Esc, navegación, teclas sin carácter, clic de mouse, cambio de foco (que además resincroniza modificadores por si se perdió un keyup) y eventos inyectados por otros programas. Eventos con `dwExtraInfo == ESGRAM_EXTRA_INFO` (los de S7) se ignoran por completo.
+- **Demo:** `cargo run -p esgram-platform-win --bin esgram-hook-demo` (registrador solo local, no escribe a disco).
+- **Pendiente de verificar a mano** (no automatizable): `´´` (qué hace Windows), AltGr, US-Internacional (`'`+`a`), apps elevadas (UIPI), 10 min de uso y Win+L.
+
+### 7.2 Ejecutor (S7): `esgram-live`
+
+**Carrera crítica:** el hook ve el delimitador *antes* de que la app lo procese, y un `SendInput` desde otro hilo no tiene orden garantizado respecto a la tecla real. Solución: con el gate activo, el hook **se traga** las teclas candidatas (espacio, Retroceso, dígitos, puntuación; nunca letras, Enter, Tab, navegación; nunca con Ctrl solo/Alt solo/Win) y el consumidor las **reproduce siempre**.
+
+- **Plegado:** si la corrección termina en el delimitador (`[Backspace(k), Insert("acción ")]`), se escribe sin él y luego se reproduce la tecla real (`soltar modificadores → ediciones → restaurar → tecla`). Sin plegado (Retroceso que deshace, autocierre) la tecla va primero, como asume el motor.
+- **Ráfagas:** `INFLIGHT` cuenta eventos pendientes; mientras sea > 0 el hook retiene todo (incluidos key-up y modificadores) y se reproduce en orden.
+- **Invariantes:** (1) una tecla suprimida se reproduce siempre, aunque el plan falle; (2) si un evento no suprimido produce acciones, no se inyecta nada y se hace `Reset`.
+- **Seguridad:** watchdog en el callback (250 ms con trabajo pendiente → gate apagado y el teclado pasa), `ACTIVE` apagado por defecto, Ctrl+C lo apaga al instante, ventanas elevadas (UIPI) nunca se suprimen, nunca se llama a `SendInput` desde el hilo del hook (interbloqueo).
+- **Conteo:** el motor solo recibe caracteres BMP precompuestos (`plan::sanitize`); n caracteres = n teclas Retroceso. `Insert` va como unidades UTF-16 con `KEYEVENTF_UNICODE`; todo marcado con `ESGRAM_EXTRA_INFO`.
+- **Pureza:** `gate.rs` (decisión) y `plan.rs` (planificador `EditAction → InputDesc`, probado contra el simulador de pantalla); la FFI solo ejecuta.
+- **Uso:** `cargo run --release -p esgram-platform-win --bin esgram-live`; Ctrl+Shift+F9 activa/desactiva.
+- **Limitación:** un clic durante una ráfaga puede reordenarse respecto a teclas retenidas (el motor recibe `Reset` igualmente).
+
+### 7.3 Atajos globales (S8)
+
+- **Quién decide:** solo el hook (`gate::decide` con `hotkeys::find`, modificadores por `GetAsyncKeyState`). Marca la `RawKey` con `swallow: Fire/Repeat/Release`; el traductor la ignora (sin `Reset`) y el consumidor nunca la reproduce.
+- **Qué se traga:** la tecla principal (down, autorepeat y up). Ctrl y Shift pasan; el plan los suelta y restaura, con tecla máscara `0xE8` para que Ctrl+Shift no cambie la distribución.
+- **Por defecto:** `Ctrl+Shift+Espacio` corregir/ciclar, `Ctrl+Shift+Retroceso` deshacer, `Ctrl+Shift+F9` interruptor de la autocorrección. `Hotkey::new` rechaza Ctrl+Alt (AltGr), modificadores como tecla y combinaciones sin modificador. Tabla en `TABLE` (atómicos, sin bloqueos); configurable en S10.
+- **Dos interruptores:** `ACTIVE` (autocorrección: retener delimitadores) y `HOTKEYS` (atajos). Los atajos funcionan con la autocorrección apagada; `Engine::set_auto(false)` mantiene la `Line` sincronizada para que ciclar/deshacer sigan funcionando. Ctrl+C y el watchdog apagan ambos.
+- **Sin nada que hacer:** la tecla se traga igual (Ctrl+Retroceso borraría una palabra). Ventana elevada (UIPI): el atajo pasa intacto. Tecla muerta pendiente: se traga y no se actúa.
+
+### 7.4 Exclusiones y campos de contraseña (S9)
+
+- **Ante la duda, excluido.** `EXCLUDED` empieza en `true`, se vuelve a `true` en cada cambio de ventana, de foco de elemento (`EVENT_OBJECT_FOCUS`), clic o Tab, y solo el hilo `uia-worker` lo baja cuando la evaluación vigente (`GEN`) termina bien. Si UI Automation no está disponible, se excluye todo.
+- **El callback del hook no hace COM:** solo atómicos y `unpark`. El hilo auxiliar mira el `.exe` en primer plano (lista `exclusions::ExclusionList`, 14 nombres por defecto: terminales, `mstsc`, gestores de contraseñas), `IUIAutomationElement::CurrentIsPassword` (timeouts de 300 ms; el elemento debe ser del mismo proceso) y el respaldo `ES_PASSWORD` de controles Edit clásicos.
+- **Excluido:** no se retienen teclas (salvo para no desordenar una ráfaga anterior), el motor solo recibe `Reset` (nunca un carácter), `Ctrl+Shift+Espacio/Retroceso` pasan intactos a la app y solo `Ctrl+Shift+F9` sigue funcionando. `--verbose` no imprime teclas de ventanas excluidas.
+- **Pendiente (S10):** lista configurable en `config.toml`, exclusión por título, UWP (`ApplicationFrameHost.exe`).
+
+### 7.5 Programa residente y configuración (S10)
+
+- **Binario `esgram`** (`crates/desktop`, sin consola): hilo principal = ventana oculta + bandeja (`Shell_NotifyIconW` a mano, globos para avisos, iconos dibujados en código: verde activo, gris pausado, ámbar excluido, rojo error); hilo `runner` = dueño de `InputHook` y `Engine`; hilo del hook como siempre. Bandeja → runner por canal (`Control`) + `wake()`; runner → bandeja por `PostMessageW` (`WM_NOTICE`, `WM_DIED`). La lógica compartida con `esgram-live` (consola) está en `platform-win::runner`.
+- **`%APPDATA%\esgram\config.toml`** (`platform-win::config`, puro): se crea con una plantilla comentada si no existe; `deny_unknown_fields` + `version`; atajos como texto (`"Ctrl+Shift+Space"`, también en español), sin Ctrl+Alt ni duplicados; `[exclusions] apps/remove` sobre las de fábrica. **Recarga:** sondeo de fecha+tamaño cada 1 s, solo se lee cuando dos lecturas seguidas coinciden. **Config inválida:** se conserva la anterior, globo con la línea del error y icono rojo 5 s; el teclado nunca se ve afectado.
+- **En caliente:** atajos, exclusiones y `retro_open`/`auto_close`. `autocorrect` solo cuenta al iniciar (el interruptor de la bandeja vale para la sesión). Un cambio de `dictionary` pide reiniciar.
+- **Inicio con Windows:** valor `ESGRAM` en `HKCU\...\Run` con la ruta del exe entre comillas; al desactivar solo se borra si apunta a este exe.
+- **Instancia única** (mutex `Local\ESGRAM-instancia`), salida limpia (`disable_gate`, `Quit`, `join`) y `panic::set_hook` que apaga el gate. **Diccionario:** config → junto al exe → `%APPDATA%\esgram` → `data/build` hacia arriba (desarrollo).
+- **Ventana de ajustes (S15):** Tauri (`app/`, binario `esgram-settings`) será otro proceso que edita `config.toml`; el archivo es el contrato.
+
 ## 8. Aprendizaje (sin IA)
 
 Señales que se registran (solo palabras, nunca frases):
@@ -182,7 +239,7 @@ Señales que se registran (solo palabras, nunca frases):
 
 ## 9. UI
 
-**Decidido (S0): Tauri 2** — UI web sin framework (HTML/JS en `app/ui/`), bandeja nativa (`tray-icon` de Tauri), bundler MSI incluido. El CLI de Tauri se instala con `npm install` dentro de `app/`.
+**Decidido (S0): Tauri 2 para la ventana de ajustes y el instalador** — UI web sin framework (HTML/JS en `app/ui/`), bundler MSI incluido. **Revisado (S10):** la bandeja y el corrector residente son el binario mínimo `esgram` (`crates/desktop`, §7.5); Tauri (`esgram-settings`) solo se abre desde la bandeja. El CLI de Tauri se instala con `npm install` dentro de `app/`.
 - **MVP:** bandeja del sistema + `config.toml` en `%APPDATA%\esgram\`.
 - **v1:** ventana de configuración completa.
 
