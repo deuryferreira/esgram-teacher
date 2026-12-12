@@ -38,6 +38,46 @@ pub fn strip_accents(word: &str) -> String {
         .collect()
 }
 
+/// Idioma de un diccionario: decide cómo se normaliza la clave de búsqueda y qué reglas aplica
+/// el motor (`¿¡` solo en español, apóstrofos en inglés).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Language {
+    #[default]
+    Es419,
+    EnUs,
+}
+
+impl Language {
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::Es419 => "es-419",
+            Language::EnUs => "en-US",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "es-419" => Some(Language::Es419),
+            "en-US" => Some(Language::EnUs),
+            _ => None,
+        }
+    }
+
+    /// Clave de búsqueda de una palabra (en minúscula o no): sin tildes en español, sin
+    /// apóstrofos en inglés (`don't` → `dont`).
+    pub fn key(self, word: &str) -> String {
+        match self {
+            Language::Es419 => strip_accents(word),
+            Language::EnUs => word.chars().filter(|c| !is_apostrophe(*c)).collect(),
+        }
+    }
+}
+
+/// `'` recto o `’` tipográfico.
+pub fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2019}')
+}
+
 /// Resultado de consultar una palabra escrita por el usuario.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lookup {
@@ -58,6 +98,7 @@ pub struct Dictionary {
     overrides: Overrides,
     names: Names,
     typos: typos::TypoData,
+    language: Language,
 }
 
 impl Dictionary {
@@ -74,17 +115,29 @@ impl Dictionary {
             overrides: Overrides::new(),
             names: Names::new(),
             typos: typos::TypoData::default(),
+            language: Language::Es419,
         })
     }
 
     /// Construye un diccionario en memoria desde palabras válidas (sin frecuencias).
     pub fn from_words<'a>(words: impl IntoIterator<Item = &'a str>) -> Self {
+        Self::from_words_in(Language::Es419, words)
+    }
+
+    /// Como [`Dictionary::from_words`] para un idioma. En inglés se conservan las mayúsculas
+    /// de cada forma (`I`, `Monday`); en español todo va en minúscula.
+    pub fn from_words_in<'a>(language: Language, words: impl IntoIterator<Item = &'a str>) -> Self {
         let mut grouped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for word in words {
-            let word = word.trim().to_lowercase();
+            let word = word.trim();
+            let word = if language == Language::Es419 {
+                word.to_lowercase()
+            } else {
+                word.to_string()
+            };
             if !word.is_empty() {
                 grouped
-                    .entry(strip_accents(&word))
+                    .entry(language.key(&word.to_lowercase()))
                     .or_default()
                     .insert(word);
             }
@@ -100,7 +153,19 @@ impl Dictionary {
             (key, forms)
         });
         let bytes = esgdict::encode(entries).expect("las claves de un BTreeMap están ordenadas");
-        Self::from_bytes(bytes).expect("el índice recién codificado es válido")
+        Self::from_bytes(bytes)
+            .expect("el índice recién codificado es válido")
+            .with_language(language)
+    }
+
+    /// Idioma del diccionario (por defecto español).
+    pub fn with_language(mut self, language: Language) -> Self {
+        self.language = language;
+        self
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
     }
 
     /// Construye un diccionario en memoria desde entradas `(clave, formas)` ya ordenadas por clave.
@@ -164,7 +229,7 @@ impl Dictionary {
         if !entry.auto || !starts_upper || strip_accents(typed) != typed {
             return None;
         }
-        let key = strip_accents(&typed.to_lowercase());
+        let key = self.language.key(&typed.to_lowercase());
         if self
             .forms(typed)
             .iter()
@@ -217,7 +282,7 @@ impl Dictionary {
     /// Formas válidas de la palabra escrita (con o sin tildes), más frecuentes primero.
     pub fn forms(&self, typed: &str) -> Vec<Form> {
         self.index
-            .get(&strip_accents(&typed.to_lowercase()))
+            .get(&self.language.key(&typed.to_lowercase()))
             .unwrap_or_default()
     }
 
@@ -225,9 +290,24 @@ impl Dictionary {
     ///
     /// La corrección devuelta conserva la capitalización: `Accion → Acción`, `ACCION → ACCIÓN`.
     pub fn lookup(&self, typed: &str) -> Lookup {
+        // `don’t` (apóstrofo tipográfico) vale como `don't`; si se corrige, se conserva el tipográfico.
+        if self.language == Language::EnUs && typed.contains('\u{2019}') {
+            return match self.lookup(&typed.replace('\u{2019}', "'")) {
+                Lookup::Unambiguous(f) => Lookup::Unambiguous(f.replace('\'', "\u{2019}")),
+                other => other,
+            };
+        }
         // Las excepciones curadas mandan sobre la política base.
         match self.overrides.get(typed) {
-            Some(Rule::Auto(form)) => return Lookup::Unambiguous(match_case(typed, form)),
+            Some(Rule::Auto(form)) => {
+                let fixed = match_case(typed, form);
+                // `I` ya escrito bien con la regla `i → I`: no hay nada que corregir.
+                return if fixed == typed {
+                    Lookup::Correct
+                } else {
+                    Lookup::Unambiguous(fixed)
+                };
+            }
             Some(Rule::Never) => return Lookup::Correct,
             Some(Rule::Cycle(_)) | None => {}
         }

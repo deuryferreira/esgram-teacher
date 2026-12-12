@@ -1,6 +1,6 @@
 import * as state from "../state.js";
 import * as api from "../api.js";
-import { el, status } from "../ui.js";
+import { el, row, status, toggle } from "../ui.js";
 
 const list = (key) => [...(state.get("exclusions", key) ?? [])];
 
@@ -11,13 +11,84 @@ async function write(key, value) {
   return r.ok;
 }
 
+const LANGS = [
+  ["en-US", "English (US)"],
+  ["es-419", "Español"],
+];
+const langList = (code) => [...(state.get("languages", code) ?? [])];
+
+async function writeLang(code, value) {
+  const r = await state.set("languages", code, value);
+  if (r.ok) status("Guardado ✓");
+  else status(r.message, true);
+  return r.ok;
+}
+
+/** «Idioma por aplicación»: cada programa de la lista usa su idioma en vez del general. */
+function languageBox(onChange) {
+  const box = el("fieldset", {}, el("legend", {}, "Idioma por aplicación"));
+  box.append(
+    row(
+      "Detectar el idioma de cada oración",
+      "Si están instalados los dos idiomas, pasa a inglés o español según las palabras que escribes (necesita al menos dos palabras claras). Evita, por ejemplo, abrir «¿» en «how are you?». Se queda con el idioma detectado hasta que cambies de programa o de campo. También puedes cambiarlo a mano desde el icono de la bandeja.",
+      toggle(state, "languages", "detect"),
+    ),
+  );
+  const rows = LANGS.flatMap(([code, label]) => langList(code).map((exe) => ({ code, label, exe })));
+  if (!rows.length) {
+    box.append(el("div", { class: "row" }, el("span", { class: "muted" }, "Todas usan el idioma general.")));
+  }
+  for (const { code, label, exe } of rows) {
+    box.append(
+      el(
+        "div",
+        { class: "row" },
+        el("code", {}, exe),
+        el("span", { class: "muted" }, label),
+        el(
+          "button",
+          {
+            type: "button",
+            "aria-label": `Quitar ${exe} de ${label}`,
+            onclick: async () => {
+              if (await writeLang(code, langList(code).filter((x) => x !== exe))) onChange();
+            },
+          },
+          "Quitar",
+        ),
+      ),
+    );
+  }
+  const input = el("input", { type: "text", placeholder: "slack.exe", "aria-label": "Nombre del programa" });
+  const sel = el("select", { "aria-label": "Idioma" });
+  const installed = new Map((state.state.data.languages ?? []).map((l) => [l.code, l.available]));
+  for (const [code, label] of LANGS) {
+    const missing = installed.size && installed.get(code) === false;
+    sel.append(el("option", { value: code, disabled: missing }, missing ? `${label} (no instalado)` : label));
+  }
+  const add = async () => {
+    const exe = await api.normalizeExe(input.value);
+    if (!exe) return status("Escribe el nombre del programa (por ejemplo slack.exe).", true);
+    if (LANGS.some(([code]) => langList(code).includes(exe))) {
+      return status("Ese programa ya tiene idioma: quítalo antes de cambiarlo.", true);
+    }
+    if (await writeLang(sel.value, [...langList(sel.value), exe])) onChange();
+  };
+  input.addEventListener("keydown", (e) => e.key === "Enter" && add());
+  box.append(
+    el("div", { class: "row" }, input, sel, el("button", { type: "button", onclick: add }, "Añadir")),
+    el("p", { class: "muted" }, "Se aplica al cambiar de ventana. Un navegador es un solo programa: no distingue sitios web."),
+  );
+  return box;
+}
+
 export function render(root) {
   const d = () => state.state.data;
   const removed = () => new Set(list("remove").map((x) => x.toLowerCase()));
   const container = el("div", {});
   root.append(
     el("h1", {}, "Aplicaciones"),
-    el("p", { class: "lead" }, "En estas aplicaciones ESGRAM no corrige nada. Las contraseñas ya se ignoran siempre."),
+    el("p", { class: "lead" }, "En las aplicaciones excluidas ESGRAM no corrige nada (las contraseñas se ignoran siempre). Aquí también eliges un idioma distinto para ciertos programas."),
     container,
   );
 
@@ -102,7 +173,7 @@ export function render(root) {
       });
       base.append(el("div", { class: "row" }, el("code", {}, exe), cb));
     }
-    container.append(mineBox, base);
+    container.append(languageBox(paint), mineBox, base);
   }
   paint();
 }

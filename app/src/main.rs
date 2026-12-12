@@ -78,6 +78,43 @@ struct State {
     names_path: String,
     learn_path: String,
     version: String,
+    /// Idiomas que ESGRAM conoce y si su diccionario está instalado.
+    languages: Vec<LanguageInfo>,
+}
+
+#[derive(Serialize)]
+struct LanguageInfo {
+    code: &'static str,
+    label: &'static str,
+    available: bool,
+}
+
+fn languages() -> Vec<LanguageInfo> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    [
+        (
+            esgram_dictionary::Language::Es419,
+            "Español (Latinoamérica)",
+        ),
+        (esgram_dictionary::Language::EnUs, "English (US)"),
+    ]
+    .into_iter()
+    .map(|(language, label)| {
+        let cfg = config::parse(&format!("language = \"{}\"", language.code())).unwrap_or_default();
+        let available = cfg
+            .dictionary_candidates(&exe_dir, &paths::config_dir())
+            .iter()
+            .any(|p| p.is_file());
+        LanguageInfo {
+            code: language.code(),
+            label,
+            available,
+        }
+    })
+    .collect()
 }
 
 fn build_state(path: &Path) -> Result<State, String> {
@@ -92,9 +129,19 @@ fn build_state(path: &Path) -> Result<State, String> {
             .collect(),
         config_path: path.display().to_string(),
         names_path: paths::names_path().display().to_string(),
-        learn_path: paths::learn_path().display().to_string(),
+        learn_path: paths::learn_path(current_language()).display().to_string(),
         version: esgram_engine::VERSION.to_string(),
+        languages: languages(),
     })
+}
+
+/// Idioma de la configuración actual (es-419 si el archivo falta o no es válido).
+fn current_language() -> esgram_dictionary::Language {
+    std::fs::read_to_string(paths::config_path())
+        .ok()
+        .and_then(|t| config::parse(&t).ok())
+        .map(|c| c.language)
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -193,7 +240,7 @@ fn learn_thresholds() -> esgram_store::Thresholds {
 
 #[tauri::command]
 fn get_learned() -> Result<LearnedView, String> {
-    let path = paths::learn_path();
+    let path = paths::learn_path(current_language());
     if !path.exists() {
         return Ok(LearnedView::default());
     }
@@ -211,7 +258,7 @@ fn get_learned() -> Result<LearnedView, String> {
 /// Olvida lo aprendido de una palabra. El residente lo aplica en menos de un minuto.
 #[tauri::command]
 fn forget_word(word: String) -> Result<usize, String> {
-    let path = paths::learn_path();
+    let path = paths::learn_path(current_language());
     if !path.exists() {
         return Ok(0);
     }
@@ -221,7 +268,7 @@ fn forget_word(word: String) -> Result<usize, String> {
 
 #[tauri::command]
 fn clear_learned() -> Result<(), String> {
-    let path = paths::learn_path();
+    let path = paths::learn_path(current_language());
     if !path.exists() {
         return Ok(());
     }
@@ -278,7 +325,7 @@ struct StatsView {
 
 #[tauri::command]
 fn get_stats() -> Result<StatsView, String> {
-    let path = paths::learn_path();
+    let path = paths::learn_path(current_language());
     if !path.exists() {
         return Ok(StatsView::default());
     }

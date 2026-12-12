@@ -2,8 +2,9 @@
 //! un momento en cuarentena. Así, si el campo resulta ser una contraseña (la detección por UI
 //! Automation tarda ~300 ms), lo escrito hasta entonces se descarta sin haber salido de memoria.
 
+use esgram_dictionary::Language;
 use esgram_engine::profile::PersonalProfile;
-use esgram_store::{Learned, Thresholds};
+use esgram_store::{Learned, Thresholds, WriterHandle};
 use std::time::{Duration, Instant};
 
 use esgram_engine::{FixKind, Signal};
@@ -65,22 +66,22 @@ pub fn to_record(signal: Signal) -> Record {
 /// Señales a la espera de que pase `HOLD`.
 #[derive(Debug, Default)]
 pub struct Quarantine {
-    held: Vec<(Instant, Signal)>,
+    held: Vec<(Instant, Language, Signal)>,
 }
 
 impl Quarantine {
-    pub fn push(&mut self, at: Instant, signal: Signal) {
-        self.held.push((at, signal));
+    pub fn push(&mut self, at: Instant, language: Language, signal: Signal) {
+        self.held.push((at, language, signal));
     }
 
-    /// Las señales que ya cumplieron el plazo, en orden.
-    pub fn release(&mut self, now: Instant) -> Vec<Signal> {
+    /// Las señales que ya cumplieron el plazo, en orden, con el idioma en que se emitieron.
+    pub fn release(&mut self, now: Instant) -> Vec<(Language, Signal)> {
         let split = self
             .held
             .iter()
-            .position(|(at, _)| now.duration_since(*at) < HOLD)
+            .position(|(at, _, _)| now.duration_since(*at) < HOLD)
             .unwrap_or(self.held.len());
-        self.held.drain(..split).map(|(_, s)| s).collect()
+        self.held.drain(..split).map(|(_, l, s)| (l, s)).collect()
     }
 
     /// Descarta todo lo retenido (campo excluido o contraseña).
@@ -94,6 +95,36 @@ impl Quarantine {
 
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
+    }
+}
+
+/// Un escritor de aprendizaje por idioma (cada idioma tiene su base: `learn.db`, `learn-en-US.db`).
+#[derive(Clone, Default)]
+pub struct LearnHandles(Vec<(Language, WriterHandle)>);
+
+impl LearnHandles {
+    pub fn new(handles: Vec<(Language, WriterHandle)>) -> Self {
+        Self(handles)
+    }
+
+    /// Encola un registro en la base de su idioma.
+    pub fn send(&self, language: Language, record: Record) {
+        if let Some((_, h)) = self.0.iter().find(|(l, _)| *l == language) {
+            h.send(record);
+        }
+    }
+
+    /// Borra lo aprendido en todos los idiomas.
+    pub fn clear(&self) {
+        for (_, h) in &self.0 {
+            h.clear();
+        }
+    }
+
+    pub fn set_thresholds(&self, t: Thresholds) {
+        for (_, h) in &self.0 {
+            h.set_thresholds(t);
+        }
     }
 }
 
@@ -127,22 +158,25 @@ mod tests {
     fn libera_solo_tras_el_plazo() {
         let t0 = Instant::now();
         let mut q = Quarantine::default();
-        q.push(t0, unknown("uno"));
-        q.push(t0 + Duration::from_secs(1), unknown("dos"));
+        q.push(t0, Language::Es419, unknown("uno"));
+        q.push(t0 + Duration::from_secs(1), Language::EnUs, unknown("dos"));
         assert!(q.release(t0 + Duration::from_millis(1000)).is_empty());
         assert_eq!(
             q.release(t0 + Duration::from_millis(1600)),
-            vec![unknown("uno")]
+            vec![(Language::Es419, unknown("uno"))]
         );
         assert_eq!(q.len(), 1);
-        assert_eq!(q.release(t0 + Duration::from_secs(3)), vec![unknown("dos")]);
+        assert_eq!(
+            q.release(t0 + Duration::from_secs(3)),
+            vec![(Language::EnUs, unknown("dos"))]
+        );
         assert!(q.is_empty());
     }
 
     #[test]
     fn clear_descarta_todo() {
         let mut q = Quarantine::default();
-        q.push(Instant::now(), unknown("uno"));
+        q.push(Instant::now(), Language::Es419, unknown("uno"));
         q.clear();
         assert!(
             q.release(Instant::now() + Duration::from_secs(9))

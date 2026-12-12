@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use esgram_dictionary::{Dictionary, Lookup, Names, Overrides};
+use esgram_dictionary::{Dictionary, Language, Lookup, Names, Overrides};
 
 fn repo(path: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -23,7 +23,26 @@ fn diccionario_real_cumple_golden() {
         );
         return;
     };
-    let golden = std::fs::read_to_string(repo("data/es-419/golden.tsv")).unwrap();
+    check_golden(&dict, "data/es-419/golden.tsv");
+}
+
+#[test]
+fn diccionario_real_en_us_cumple_golden() {
+    let dict_path = repo("data/build/en-US.esgdict");
+    let Ok(dict) = Dictionary::load(&dict_path).map(|d| {
+        d.with_language(Language::EnUs)
+            .with_overrides(Overrides::builtin_en_us())
+    }) else {
+        eprintln!(
+            "AVISO: falta {dict_path:?} (ejecuta `esgram-dict fetch --lang en-US` y `esgram-dict build --lang en-US`); prueba omitida"
+        );
+        return;
+    };
+    check_golden(&dict, "data/en-US/golden.tsv");
+}
+
+fn check_golden(dict: &Dictionary, golden_path: &str) {
+    let golden = std::fs::read_to_string(repo(golden_path)).unwrap();
 
     let mut failures = Vec::new();
     let mut total = 0;

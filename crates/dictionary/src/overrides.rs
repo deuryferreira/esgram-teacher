@@ -15,10 +15,11 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::strip_accents;
+use crate::Language;
 
 /// Texto de las excepciones curadas, embebido (dato propio y pequeño, sin licencia ajena).
 const BUILTIN_ES_419: &str = include_str!("../../../data/es-419/overrides.tsv");
+const BUILTIN_EN_US: &str = include_str!("../../../data/en-US/overrides.tsv");
 
 /// Qué hacer con una palabra escrita.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,8 +63,20 @@ impl Overrides {
         Self::parse(BUILTIN_ES_419).expect("overrides.tsv embebido debe ser válido")
     }
 
-    /// Parsea el formato TSV. Falla con el número de línea si algo no cuadra.
+    /// Reglas curadas de en-US (contracciones sin apóstrofo) embebidas en el binario.
+    pub fn builtin_en_us() -> Self {
+        Self::parse_in(Language::EnUs, BUILTIN_EN_US)
+            .expect("overrides.tsv de en-US embebido debe ser válido")
+    }
+
+    /// Parsea el formato TSV de es-419. Falla con el número de línea si algo no cuadra.
     pub fn parse(text: &str) -> Result<Self, OverridesError> {
+        Self::parse_in(Language::Es419, text)
+    }
+
+    /// Parsea el formato TSV de un idioma. En inglés las formas conservan sus mayúsculas
+    /// (`I'm`) y se comparan con la palabra escrita sin apóstrofos (`im`).
+    pub fn parse_in(language: Language, text: &str) -> Result<Self, OverridesError> {
         let mut rules = HashMap::new();
         for (i, raw) in text.lines().enumerate() {
             let line = i + 1;
@@ -79,7 +92,7 @@ impl Overrides {
             }
             let rule = match (cols.get(1).copied(), cols.get(2).copied()) {
                 (Some("auto"), Some(form)) if !form.is_empty() && !form.contains(',') => {
-                    Rule::Auto(check_form(&key, form).map_err(err)?)
+                    Rule::Auto(check_form(language, &key, form).map_err(err)?)
                 }
                 (Some("auto"), _) => {
                     return Err(err(format!("`{key}`: `auto` lleva exactamente una forma")));
@@ -87,7 +100,7 @@ impl Overrides {
                 (Some("ciclo"), Some(list)) if !list.is_empty() => {
                     let forms = list
                         .split(',')
-                        .map(|f| check_form(&key, f.trim()))
+                        .map(|f| check_form(language, &key, f.trim()))
                         .collect::<Result<Vec<_>, _>>()
                         .map_err(err)?;
                     Rule::Cycle(forms)
@@ -137,13 +150,17 @@ impl Overrides {
     }
 }
 
-/// Una forma debe ser la propia palabra con o sin tildes: `strip_accents(forma) == clave`.
-fn check_form(key: &str, form: &str) -> Result<String, String> {
-    let form = form.to_lowercase();
+/// Una forma debe ser la propia palabra con o sin tildes (o apóstrofos en inglés):
+/// `language.key(forma) == language.key(clave)`.
+fn check_form(language: Language, key: &str, form: &str) -> Result<String, String> {
+    let form = match language {
+        Language::Es419 => form.to_lowercase(),
+        Language::EnUs => form.to_string(),
+    };
     if form.is_empty() {
         return Err(format!("`{key}`: forma vacía"));
     }
-    if strip_accents(&form) != strip_accents(key) {
+    if language.key(&form.to_lowercase()) != language.key(key) {
         return Err(format!(
             "`{key}`: la forma `{form}` no corresponde a la palabra"
         ));

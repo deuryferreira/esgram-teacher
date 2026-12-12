@@ -28,7 +28,28 @@ export function render(root) {
     el("p", { class: "lead" }, "Los cambios se aplican solos en un par de segundos."),
   );
 
+  const languages = state.state.data.languages ?? [];
+  const lang = el("select", {});
+  for (const l of languages) {
+    lang.append(el("option", { value: l.code, disabled: !l.available }, l.available ? l.label : `${l.label} (no instalado)`));
+  }
+  lang.value = state.get(null, "language");
+  lang.addEventListener("change", async () => {
+    const r = await state.set(null, "language", lang.value);
+    report(r, lang, () => (lang.value = state.get(null, "language")));
+  });
+
   root.append(
+    el(
+      "fieldset",
+      {},
+      el("legend", {}, "Idioma"),
+      row(
+        "Idioma del corrector",
+        "Se aplica en un par de segundos. En inglés se corrigen contracciones («dont» → «don't») y «i» → «I»; ¿ ¡ y los errores de tecleo son solo del español. Cada idioma aprende por separado.",
+        lang,
+      ),
+    ),
     el(
       "fieldset",
       {},

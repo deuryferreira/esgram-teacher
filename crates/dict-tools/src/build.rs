@@ -6,11 +6,12 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
+use esgram_dictionary::Language;
 use esgram_dictionary::esgdict::{self, Form, NO_RANK};
-use esgram_dictionary::strip_accents;
 use sha2::{Digest, Sha256};
 
 use crate::hunspell::Hunspell;
+use crate::lang::Spec;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -28,6 +29,18 @@ pub fn parse_frequencies(text: &str) -> HashMap<String, u16> {
     ranks
 }
 
+/// Una forma entra al índice si son solo letras; en inglés también con apóstrofo interior
+/// (`don't`, `o'clock`), nunca al principio ni al final.
+fn is_valid_form(form: &str, language: Language) -> bool {
+    if form.is_empty() {
+        return false;
+    }
+    let last = form.chars().count() - 1;
+    form.chars().enumerate().all(|(i, c)| {
+        c.is_alphabetic() || (language == Language::EnUs && c == '\'' && i > 0 && i < last)
+    })
+}
+
 /// Convierte formas válidas en entradas ordenadas `(clave sin tildes, formas por frecuencia)`.
 ///
 /// - Se descartan las formas con caracteres que no son letras: el motor nunca las vería como palabra.
@@ -36,6 +49,7 @@ pub fn parse_frequencies(text: &str) -> HashMap<String, u16> {
 pub fn build_entries(
     valid_forms: impl IntoIterator<Item = String>,
     ranks: &HashMap<String, u16>,
+    language: Language,
 ) -> Vec<(String, Vec<Form>)> {
     // clave → (forma en minúsculas → ¿existe exactamente así?, mejor variante con mayúscula)
     #[derive(Default)]
@@ -46,11 +60,11 @@ pub fn build_entries(
     let mut grouped: BTreeMap<String, BTreeMap<String, Variants>> = BTreeMap::new();
 
     for form in valid_forms {
-        if form.is_empty() || !form.chars().all(char::is_alphabetic) {
+        if !is_valid_form(&form, language) {
             continue;
         }
         let lower = form.to_lowercase();
-        let key = strip_accents(&lower);
+        let key = language.key(&lower);
         let variants = grouped
             .entry(key)
             .or_default()
@@ -77,10 +91,19 @@ pub fn build_entries(
                             .next()
                             .unwrap_or_else(|| lower.clone())
                     };
-                    Form {
-                        text,
-                        rank: ranks.get(&lower).copied().unwrap_or(NO_RANK),
-                    }
+                    // Las contracciones (`don't`) no están en las listas de frecuencias, que
+                    // las parten o las escriben sin apóstrofo: se usa el rango de la forma sin él.
+                    let rank = ranks
+                        .get(&lower)
+                        .or_else(|| {
+                            lower
+                                .contains('\'')
+                                .then(|| ranks.get(&language.key(&lower)))
+                                .flatten()
+                        })
+                        .copied()
+                        .unwrap_or(NO_RANK);
+                    Form { text, rank }
                 })
                 .collect();
             forms.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.text.cmp(&b.text)));
@@ -90,21 +113,27 @@ pub fn build_entries(
 }
 
 /// Construye `out` a partir de los datos descargados en `data/build/`.
-pub fn run(root: &Path, out: &Path) -> Result<()> {
+pub fn run(root: &Path, out: &Path, spec: &Spec) -> Result<()> {
     let started = Instant::now();
     let dir = root.join("data/build");
-    let aff = fs::read_to_string(dir.join("rla-es/es.aff"))
-        .map_err(|e| format!("falta rla-es/es.aff (¿ejecutaste `esgram-dict fetch`?): {e}"))?;
-    let dic = fs::read_to_string(dir.join("rla-es/es.dic"))?;
-    let freq = fs::read_to_string(dir.join("es_50k.txt"))
-        .map_err(|e| format!("falta es_50k.txt (¿ejecutaste `esgram-dict fetch`?): {e}"))?;
+    let read = |file: &str| {
+        fs::read_to_string(dir.join(file)).map_err(|e| {
+            format!(
+                "falta {file} (¿ejecutaste `esgram-dict fetch --lang {}`?): {e}",
+                spec.code
+            )
+        })
+    };
+    let aff = read(spec.aff)?;
+    let dic = read(spec.dic)?;
+    let freq = read(spec.freq)?;
 
     let hunspell = Hunspell::parse(&aff, &dic)?;
     let mut valid = hunspell.expand_all();
     valid.sort_unstable();
     valid.dedup();
     let ranks = parse_frequencies(&freq);
-    let entries = build_entries(valid, &ranks);
+    let entries = build_entries(valid, &ranks, spec.language);
 
     let keys = entries.len();
     let forms: usize = entries.iter().map(|(_, f)| f.len()).sum();
@@ -136,7 +165,36 @@ mod tests {
         build_entries(
             forms.iter().map(|s| s.to_string()),
             &parse_frequencies(freq),
+            Language::Es419,
         )
+    }
+
+    fn en_entries(forms: &[&str], freq: &str) -> Vec<(String, Vec<Form>)> {
+        build_entries(
+            forms.iter().map(|s| s.to_string()),
+            &parse_frequencies(freq),
+            Language::EnUs,
+        )
+    }
+
+    #[test]
+    fn ingles_agrupa_sin_apostrofo_y_conserva_mayusculas() {
+        let e = en_entries(
+            &[
+                "don't", "it's", "its", "I'm", "I", "Monday", "'tis", "dogs'", "o'clock",
+            ],
+            "its 100\ndont 50\n",
+        );
+        let get = |k: &str| e.iter().find(|(key, _)| key == k).map(|(_, f)| f.clone());
+        assert_eq!(get("dont").unwrap()[0].text, "don't");
+        assert_eq!(get("dont").unwrap()[0].rank, 1); // rango de `dont`
+        let its: Vec<_> = get("its").unwrap().iter().map(|f| f.text.clone()).collect();
+        assert_eq!(its, ["it's", "its"]); // mismo rango: orden alfabético
+        assert_eq!(get("im").unwrap()[0].text, "I'm");
+        assert_eq!(get("i").unwrap()[0].text, "I");
+        assert_eq!(get("monday").unwrap()[0].text, "Monday");
+        assert!(get("tis").is_none() && get("dogs").is_none()); // apóstrofo inicial o final
+        assert_eq!(get("oclock").unwrap()[0].text, "o'clock");
     }
 
     #[test]

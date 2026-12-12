@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use esgram_dictionary::Language;
 use esgram_engine::{EngineConfig, TyposMode};
 use serde::Deserialize;
 
@@ -11,13 +12,17 @@ use crate::hotkeys::{self, Hotkey, HotkeyAction};
 
 pub const VERSION: u32 = 1;
 pub const LANGUAGE: &str = "es-419";
-pub const DICTIONARY_FILE: &str = "es-419.esgdict";
+
+/// Archivo del índice de un idioma: `es-419.esgdict`, `en-US.esgdict`.
+pub fn dictionary_file(language: Language) -> String {
+    format!("{}.esgdict", language.code())
+}
 
 /// Plantilla con comentarios que se escribe la primera vez (y solo si el archivo no existe).
 pub const DEFAULT_TOML: &str = r#"# ESGRAM: este archivo se recarga solo al guardarlo.
 # Borra el archivo para volver a los valores de fábrica.
 version = 1
-language = "es-419"
+language = "es-419"    # "es-419" o "en-US"; se aplica solo al guardar
 # dictionary = 'C:\ruta\es-419.esgdict'   # por defecto se busca junto al programa
 
 [engine]
@@ -34,6 +39,11 @@ toggle  = "Ctrl+Shift+F9"
 [exclusions]
 apps   = []          # se suman a las de fábrica, p. ej. ["code.exe"]
 remove = []          # quita de las de fábrica, p. ej. ["conhost.exe"]
+
+[languages]          # idioma por aplicación (sobre `language`); se aplica solo, p. ej. ["slack.exe"]
+detect = false       # detecta el idioma de cada oración (palabras frecuentes) si están instalados los dos
+en-US  = []
+es-419 = []
 
 [startup]
 enabled = false      # iniciar con Windows
@@ -78,6 +88,7 @@ struct RawConfig {
     engine: RawEngine,
     hotkeys: RawHotkeys,
     exclusions: RawExclusions,
+    languages: RawLanguages,
     startup: RawStartup,
     privacy: RawPrivacy,
     learning: RawLearning,
@@ -197,6 +208,17 @@ struct RawHotkeys {
     toggle: String,
 }
 
+/// Idioma por aplicación: una lista de programas por idioma.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawLanguages {
+    detect: bool,
+    #[serde(rename = "en-US")]
+    en_us: Vec<String>,
+    #[serde(rename = "es-419")]
+    es_419: Vec<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawExclusions {
@@ -219,6 +241,7 @@ impl Default for RawConfig {
             engine: RawEngine::default(),
             hotkeys: RawHotkeys::default(),
             exclusions: RawExclusions::default(),
+            languages: RawLanguages::default(),
             startup: RawStartup::default(),
             privacy: RawPrivacy::default(),
             learning: RawLearning::default(),
@@ -252,6 +275,7 @@ impl Default for RawHotkeys {
 /// Configuración ya validada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    pub language: Language,
     pub dictionary: Option<PathBuf>,
     pub autocorrect: bool,
     pub retro_open: bool,
@@ -262,6 +286,10 @@ pub struct Config {
     pub hotkeys: Vec<Hotkey>,
     pub exclusion_apps: Vec<String>,
     pub exclusion_remove: Vec<String>,
+    /// Idioma de ciertas aplicaciones (nombre normalizado de su `.exe`), sobre `language`.
+    pub app_languages: Vec<(String, Language)>,
+    /// Detección del idioma por oración (S18c).
+    pub detect_language: bool,
     pub startup: bool,
     /// Registrar señales de aprendizaje (solo palabras sueltas).
     pub learn: bool,
@@ -314,12 +342,12 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             raw.version
         )));
     }
-    if raw.language != LANGUAGE {
+    let Some(language) = Language::from_code(&raw.language) else {
         return Err(ConfigError::Invalid(format!(
-            "language = «{}» no está disponible todavía (solo «{LANGUAGE}»)",
+            "language = «{}» no está disponible (usa \"es-419\" o \"en-US\")",
             raw.language
         )));
-    }
+    };
     let mut table: Vec<Hotkey> = Vec::new();
     for (name, text, action) in [
         (
@@ -358,6 +386,28 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
             )));
         }
     };
+    let mut app_languages: Vec<(String, Language)> = Vec::new();
+    for (language, apps) in [
+        (Language::EnUs, &raw.languages.en_us),
+        (Language::Es419, &raw.languages.es_419),
+    ] {
+        for app in apps {
+            let name = crate::exclusions::normalize(app).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "[languages] {}: nombre de programa vacío",
+                    language.code()
+                ))
+            })?;
+            if let Some((_, other)) = app_languages.iter().find(|(n, _)| *n == name) {
+                return Err(ConfigError::Invalid(if *other == language {
+                    format!("[languages] «{name}» está repetido")
+                } else {
+                    format!("[languages] «{name}» aparece en dos idiomas")
+                }));
+            }
+            app_languages.push((name, language));
+        }
+    }
     let l = &raw.learning;
     for (name, v, lo, hi) in [
         ("exceptions_after", l.exceptions_after, 2, 10),
@@ -372,6 +422,7 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         }
     }
     Ok(Config {
+        language,
         dictionary: raw.dictionary,
         autocorrect: raw.engine.autocorrect,
         retro_open: raw.engine.retro_open,
@@ -380,6 +431,8 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         hotkeys: table,
         exclusion_apps: raw.exclusions.apps,
         exclusion_remove: raw.exclusions.remove,
+        app_languages,
+        detect_language: raw.languages.detect,
         startup: raw.startup.enabled,
         learn: raw.privacy.learn,
         typos,
@@ -409,6 +462,19 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
 }
 
 impl Config {
+    /// Idioma que corresponde a un programa (`code.exe`, con o sin ruta): el de su entrada en
+    /// `[languages]` o, si no tiene, el idioma por defecto.
+    pub fn language_for_app(&self, exe: Option<&str>) -> Language {
+        exe.and_then(crate::exclusions::normalize)
+            .and_then(|name| {
+                self.app_languages
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, l)| *l)
+            })
+            .unwrap_or(self.language)
+    }
+
     pub fn engine_config(&self) -> EngineConfig {
         EngineConfig {
             auto_close: self.auto_close,
@@ -432,18 +498,32 @@ impl Config {
     /// Dónde buscar el diccionario, por orden. Una ruta relativa de la config cuelga de
     /// `config_dir`; los últimos candidatos son para desarrollo (`data/build` junto al código).
     pub fn dictionary_candidates(&self, exe_dir: &Path, config_dir: &Path) -> Vec<PathBuf> {
+        self.dictionary_candidates_for(self.language, exe_dir, config_dir)
+    }
+
+    /// Como [`Config::dictionary_candidates`] para otro idioma. La ruta `dictionary = '…'` de la
+    /// configuración solo vale para el idioma por defecto.
+    pub fn dictionary_candidates_for(
+        &self,
+        language: Language,
+        exe_dir: &Path,
+        config_dir: &Path,
+    ) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        if let Some(p) = &self.dictionary {
+        if language == self.language
+            && let Some(p) = &self.dictionary
+        {
             out.push(if p.is_absolute() {
                 p.clone()
             } else {
                 config_dir.join(p)
             });
         }
-        out.push(exe_dir.join(DICTIONARY_FILE));
-        out.push(config_dir.join(DICTIONARY_FILE));
+        let file = dictionary_file(language);
+        out.push(exe_dir.join(&file));
+        out.push(config_dir.join(&file));
         for dir in exe_dir.ancestors().take(5) {
-            out.push(dir.join("data").join("build").join(DICTIONARY_FILE));
+            out.push(dir.join("data").join("build").join(&file));
         }
         out
     }
@@ -503,6 +583,51 @@ mod tests {
             parse("language = \"en\""),
             Err(ConfigError::Invalid(_))
         ));
+        assert_eq!(
+            parse("language = \"en-US\"").unwrap().language,
+            Language::EnUs
+        );
+        assert_eq!(Config::default().language, Language::Es419);
+    }
+
+    #[test]
+    fn idioma_por_aplicacion() {
+        let c =
+            parse("language = \"es-419\"\n[languages]\nen-US = [\"Slack\", \"C:/x/Teams.exe\"]\n")
+                .unwrap();
+        assert_eq!(c.language_for_app(Some("slack.exe")), Language::EnUs);
+        assert_eq!(
+            c.language_for_app(Some("C:\\apps\\TEAMS.EXE")),
+            Language::EnUs
+        );
+        assert_eq!(c.language_for_app(Some("word.exe")), Language::Es419);
+        assert_eq!(c.language_for_app(None), Language::Es419);
+        // con inglés por defecto, es posible fijar apps en español
+        let c = parse("language = \"en-US\"\n[languages]\nes-419 = [\"outlook.exe\"]\n").unwrap();
+        assert_eq!(c.language_for_app(Some("outlook.exe")), Language::Es419);
+        assert_eq!(c.language_for_app(Some("slack.exe")), Language::EnUs);
+        assert!(Config::default().app_languages.is_empty());
+    }
+
+    #[test]
+    fn deteccion_de_idioma_es_opt_in() {
+        assert!(!Config::default().detect_language);
+        assert!(
+            parse("[languages]\ndetect = true\n")
+                .unwrap()
+                .detect_language
+        );
+        assert!(parse("[languages]\ndetect = \"si\"\n").is_err());
+    }
+
+    #[test]
+    fn idioma_por_aplicacion_invalido() {
+        let dos = "[languages]\nen-US = [\"a.exe\"]\nes-419 = [\"A\"]\n";
+        assert!(matches!(parse(dos), Err(ConfigError::Invalid(m)) if m.contains("dos idiomas")));
+        let repetido = "[languages]\nen-US = [\"a.exe\", \"a\"]\n";
+        assert!(matches!(parse(repetido), Err(ConfigError::Invalid(m)) if m.contains("repetido")));
+        assert!(parse("[languages]\nen-US = [\"\"]\n").is_err());
+        assert!(parse("[languages]\nfr = [\"a.exe\"]\n").is_err());
     }
 
     #[test]
@@ -535,8 +660,8 @@ mod tests {
         let cfg = Path::new("C:/cfg");
         let v = c.dictionary_candidates(exe, cfg);
         assert_eq!(v[0], cfg.join("mi.esgdict"));
-        assert_eq!(v[1], exe.join(DICTIONARY_FILE));
-        assert_eq!(v[2], cfg.join(DICTIONARY_FILE));
+        assert_eq!(v[1], exe.join("es-419.esgdict"));
+        assert_eq!(v[2], cfg.join("es-419.esgdict"));
         assert!(
             v[3..]
                 .iter()
@@ -544,7 +669,16 @@ mod tests {
                     || p.ends_with(r"data\build\es-419.esgdict"))
         );
         let sin = Config::default().dictionary_candidates(exe, cfg);
-        assert_eq!(sin[0], exe.join(DICTIONARY_FILE));
+        assert_eq!(sin[0], exe.join("es-419.esgdict"));
+        let en = parse("language = \"en-US\"\n")
+            .unwrap()
+            .dictionary_candidates(exe, cfg);
+        assert_eq!(en[0], exe.join("en-US.esgdict"));
+        assert_eq!(en[1], cfg.join("en-US.esgdict"));
+        assert!(
+            en[2].ends_with("data/build/en-US.esgdict")
+                || en[2].ends_with(r"data\build\en-US.esgdict")
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
+use esgram_dictionary::{Dictionary, Language};
 use esgram_engine::{Command, EditAction, Engine, InputEvent};
 use esgram_store::Record;
 
@@ -15,14 +16,20 @@ use crate::keys::Swallow;
 use crate::learn::{Quarantine, to_record};
 use crate::plan::{build_plan, fold_delimiter, sanitize};
 
+type Profile = std::sync::Arc<esgram_engine::profile::PersonalProfile>;
+
 /// Órdenes que recibe el bucle desde otro hilo (la bandeja).
 pub enum Control {
     /// Nueva configuración ya validada.
     Apply(Box<Config>),
     /// Autocorrección para esta sesión (no reescribe el archivo).
     SetAuto(bool),
-    /// Perfil personal recalculado (excepciones, palabras propias, orden al ciclar).
-    SetProfile(std::sync::Arc<esgram_engine::profile::PersonalProfile>),
+    /// Perfil personal de un idioma recalculado (excepciones, palabras propias, orden al ciclar).
+    SetProfile(Language, Profile),
+    /// El diccionario de otro idioma terminó de cargar (se carga en segundo plano).
+    AddDictionary(Box<Dictionary>),
+    /// Cambia a mano al otro idioma cargado (hasta que se cambie de programa).
+    ToggleLanguage,
     /// `nombres.txt` del usuario, recargado.
     SetNames(std::sync::Arc<esgram_dictionary::Names>),
     Quit,
@@ -34,8 +41,11 @@ pub enum Notice {
     Toggled(bool),
     Failsafe,
     InjectFailed(u32),
-    /// Cambió algo que solo se aplica al reiniciar (el diccionario).
+    /// Cambió algo que solo se aplica al reiniciar (la ruta del diccionario, o un idioma sin
+    /// diccionario cargado).
     NeedsRestart,
+    /// El idioma activo cambió (por la aplicación, la detección o a mano).
+    Language(Language),
 }
 
 /// Garantiza `settle` exactamente una vez por evento contado, aunque haya un pánico.
@@ -60,7 +70,62 @@ fn apply(hook: &InputHook, engine: &mut Engine, old: &Config, new: &Config) -> b
     {
         engine.set_config(new.engine_config());
     }
-    old.dictionary != new.dictionary
+    if old.detect_language != new.detect_language {
+        engine.set_detect(new.detect_language);
+    }
+    let mut restart = old.dictionary != new.dictionary;
+    if old.language != new.language && !engine.set_language(new.language) {
+        restart = true; // el diccionario de ese idioma aún no está cargado (o no está instalado)
+    }
+    restart
+}
+
+/// Qué idioma toca según el programa en primer plano y el cambio manual de la bandeja (puro).
+#[derive(Debug, Default)]
+struct LanguageSync {
+    /// Último programa que no es ESGRAM.
+    app: Option<String>,
+    /// Cambio manual: el programa en que se hizo y el idioma elegido. Vale mientras se siga en él.
+    manual: Option<(Option<String>, Language)>,
+}
+
+impl LanguageSync {
+    /// El primer plano cambió. `None` = no tocar el idioma (ventanas propias: el menú de la
+    /// bandeja o la de ajustes roban el foco un momento y no deben reiniciar nada).
+    fn on_focus(&mut self, app: Option<String>, config: &Config) -> Option<Language> {
+        if matches!(app.as_deref(), Some("esgram.exe" | "esgram-settings.exe")) {
+            return None;
+        }
+        if self.manual.as_ref().is_some_and(|(from, _)| *from != app) {
+            self.manual = None;
+        }
+        self.app = app;
+        Some(self.wanted(config))
+    }
+
+    fn wanted(&self, config: &Config) -> Language {
+        match &self.manual {
+            Some((_, language)) => *language,
+            None => config.language_for_app(self.app.as_deref()),
+        }
+    }
+
+    /// Cambio manual al otro idioma; devuelve el elegido.
+    fn toggle(&mut self, current: Language) -> Language {
+        let other = match current {
+            Language::Es419 => Language::EnUs,
+            Language::EnUs => Language::Es419,
+        };
+        self.manual = Some((self.app.clone(), other));
+        other
+    }
+}
+
+/// Pone el idioma pedido. Si ese idioma no está cargado, se queda el actual.
+fn apply_language(engine: &mut Engine, wanted: Language) {
+    if wanted != engine.language() {
+        engine.set_language(wanted);
+    }
 }
 
 fn set_auto(hook: &InputHook, engine: &mut Engine, on: bool) {
@@ -76,19 +141,19 @@ fn pump_learning(
     engine: &mut Engine,
     learning: bool,
     quarantine: &mut Quarantine,
-    learn: &mut impl FnMut(Record),
+    learn: &mut impl FnMut(Language, Record),
 ) {
-    let signals = engine.drain_signals();
+    let signals = engine.drain_signals_tagged();
     if !learning || hook.is_excluded() {
         quarantine.clear();
         return;
     }
     let now = Instant::now();
-    for s in signals {
-        quarantine.push(now, s);
+    for (language, s) in signals {
+        quarantine.push(now, language, s);
     }
-    for s in quarantine.release(now) {
-        learn(to_record(s));
+    for (language, s) in quarantine.release(now) {
+        learn(language, to_record(s));
     }
 }
 
@@ -103,23 +168,46 @@ pub fn run(
     ctrl: Receiver<Control>,
     verbose: bool,
     mut notify: impl FnMut(Notice),
-    mut learn: impl FnMut(Record),
+    mut learn: impl FnMut(Language, Record),
     mut on_effect: impl FnMut(Effect),
 ) {
     engine.set_config(config.engine_config());
     set_auto(&hook, &mut engine, config.autocorrect);
+    engine.set_detect(config.detect_language);
     hook.set_hotkeys(&config.hotkeys);
     hook.set_inject_pace(config.inject_pace_ms);
     hook.set_exclusions(config.exclusion_list());
     hook.set_hotkeys_enabled(true);
 
-    // Último perfil recibido (se conserva por si `[learning] apply` se apaga y se vuelve a encender).
-    let mut profile: std::sync::Arc<esgram_engine::profile::PersonalProfile> =
-        std::sync::Arc::default();
+    // Últimos perfiles recibidos (se conservan por si `[learning] apply` se apaga y se vuelve a encender).
+    let mut profiles: Vec<(Language, Profile)> = Vec::new();
+    let effective = |config: &Config, profiles: &[(Language, Profile)], language: Language| {
+        if config.learning.apply {
+            profiles
+                .iter()
+                .find(|(l, _)| *l == language)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default()
+        } else {
+            std::sync::Arc::default()
+        }
+    };
     let mut warned = false;
     let mut last_reason = String::new();
     let mut quarantine = Quarantine::default();
+    let mut shown_language = engine.language();
+    notify(Notice::Language(shown_language));
+    let mut fg_seq = 0u64;
+    let mut lang_sync = LanguageSync::default();
     while let Some(item) = hook.next_item() {
+        // Idioma de la aplicación en primer plano (antes de procesar la tecla).
+        let (seq, app) = hook.foreground_app();
+        if seq != fg_seq {
+            fg_seq = seq;
+            if let Some(wanted) = lang_sync.on_focus(app, &config) {
+                apply_language(&mut engine, wanted);
+            }
+        }
         let guard = SettleGuard(item.key.is_some_and(|k| k.counted));
         let fx = &mut Fx {
             enabled: config.effects.enabled,
@@ -134,30 +222,41 @@ pub fn run(
                     set_auto(&hook, &mut engine, on);
                     notify(Notice::Toggled(on));
                 }
-                Ok(Control::SetNames(n)) => engine.set_user_names(n),
-                Ok(Control::SetProfile(p)) => {
-                    profile = p;
-                    engine.set_profile(if config.learning.apply {
-                        profile.clone()
-                    } else {
-                        std::sync::Arc::default()
-                    });
+                Ok(Control::ToggleLanguage) => {
+                    let other = lang_sync.toggle(engine.language());
+                    engine.set_language(other);
+                }
+                Ok(Control::SetNames(n)) => engine.set_user_names_for(Language::Es419, n),
+                Ok(Control::SetProfile(language, p)) => {
+                    profiles.retain(|(l, _)| *l != language);
+                    profiles.push((language, p));
+                    engine.set_profile_for(language, effective(&config, &profiles, language));
+                }
+                Ok(Control::AddDictionary(dictionary)) => {
+                    engine.add_dictionary(*dictionary);
+                    // Si la configuración ya pedía ese idioma, se activa ahora.
+                    if engine.language() != config.language {
+                        engine.set_language(config.language);
+                    }
                 }
                 Ok(Control::Apply(new)) => {
                     if apply(&hook, &mut engine, &config, &new) {
                         notify(Notice::NeedsRestart);
                     }
                     if config.learning.apply != new.learning.apply {
-                        engine.set_profile(if new.learning.apply {
-                            profile.clone()
-                        } else {
-                            std::sync::Arc::default()
-                        });
+                        for language in [Language::Es419, Language::EnUs] {
+                            engine.set_profile_for(language, effective(&new, &profiles, language));
+                        }
                     }
                     config = *new;
+                    apply_language(&mut engine, lang_sync.wanted(&config));
                 }
                 Err(TryRecvError::Empty) => break,
             }
+        }
+        if engine.language() != shown_language {
+            shown_language = engine.language();
+            notify(Notice::Language(shown_language));
         }
         pump_learning(
             &hook,
@@ -352,5 +451,66 @@ fn process(
         if verbose {
             println!("corregido: {actions:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config;
+
+    fn cfg() -> Config {
+        config::parse("[languages]\nen-US = [\"slack.exe\"]\n").unwrap()
+    }
+
+    #[test]
+    fn el_idioma_sigue_al_programa_en_primer_plano() {
+        let c = cfg();
+        let mut s = LanguageSync::default();
+        assert_eq!(
+            s.on_focus(Some("slack.exe".into()), &c),
+            Some(Language::EnUs)
+        );
+        assert_eq!(
+            s.on_focus(Some("word.exe".into()), &c),
+            Some(Language::Es419)
+        );
+        assert_eq!(s.on_focus(None, &c), Some(Language::Es419));
+    }
+
+    #[test]
+    fn las_ventanas_propias_no_cambian_nada() {
+        let c = cfg();
+        let mut s = LanguageSync::default();
+        s.on_focus(Some("slack.exe".into()), &c);
+        assert_eq!(s.on_focus(Some("esgram.exe".into()), &c), None);
+        assert_eq!(s.on_focus(Some("esgram-settings.exe".into()), &c), None);
+        assert_eq!(
+            s.on_focus(Some("slack.exe".into()), &c),
+            Some(Language::EnUs)
+        );
+    }
+
+    #[test]
+    fn el_cambio_manual_aguanta_el_menu_de_la_bandeja_y_acaba_al_cambiar_de_programa() {
+        let c = cfg();
+        let mut s = LanguageSync::default();
+        s.on_focus(Some("word.exe".into()), &c);
+        assert_eq!(s.toggle(Language::Es419), Language::EnUs);
+        // el menú roba el foco y lo devuelve a Word: sigue en inglés
+        assert_eq!(s.on_focus(Some("esgram.exe".into()), &c), None);
+        assert_eq!(
+            s.on_focus(Some("word.exe".into()), &c),
+            Some(Language::EnUs)
+        );
+        // al cambiar de programa vuelve a mandar la configuración
+        assert_eq!(
+            s.on_focus(Some("slack.exe".into()), &c),
+            Some(Language::EnUs)
+        );
+        assert_eq!(
+            s.on_focus(Some("word.exe".into()), &c),
+            Some(Language::Es419)
+        );
     }
 }

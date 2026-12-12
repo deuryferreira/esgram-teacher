@@ -277,6 +277,12 @@ impl InputHook {
         hook::EXCLUDED.load(Ordering::SeqCst)
     }
 
+    /// Programa en primer plano (nombre normalizado) y su número de secuencia: el número sube
+    /// con cada evaluación, así quien consulta sabe cuándo releer.
+    pub fn foreground_app(&self) -> (u64, Option<String>) {
+        hook::FG_APP.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
     /// Motivo de la última exclusión (vacío si no hay). Nunca incluye lo que se escribe.
     pub fn exclusion_reason(&self) -> String {
         hook::REASON.lock().map(|r| r.clone()).unwrap_or_default()

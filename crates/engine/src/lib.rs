@@ -14,13 +14,15 @@
 //! (clic, foco nuevo, texto que no vio), se calla.
 
 mod context;
+mod detect;
 mod line;
 pub mod profile;
 #[doc(hidden)]
 pub mod sim;
 
 use context::Sentence;
-use esgram_dictionary::{Dictionary, Lookup, Names, Resolved};
+use detect::Detector;
+use esgram_dictionary::{Dictionary, Language, Lookup, Names, Resolved, is_apostrophe};
 use line::{Line, MAX_REWRITE_CHARS, Origin, Seg};
 use profile::PersonalProfile;
 use std::sync::Arc;
@@ -163,7 +165,11 @@ const MAX_SIGNALS: usize = 64;
 /// Motor de corrección. Mantiene la palabra en curso y la línea de texto reciente.
 #[derive(Debug)]
 pub struct Engine {
+    /// Diccionario del idioma activo; los demás esperan en `others` (ver `set_language`).
     dictionary: Dictionary,
+    others: Vec<Dictionary>,
+    /// Configuración pedida (sin máscara); `config` es la efectiva para el idioma activo.
+    base_config: EngineConfig,
     config: EngineConfig,
     word: String,
     line: Line,
@@ -182,11 +188,41 @@ pub struct Engine {
     unconfirmed_prev: Option<String>,
     /// La palabra en curso es una retomada con Retroceso (ya se contó como desconocida).
     resumed: bool,
-    signals: Vec<Signal>,
+    signals: Vec<(Language, Signal)>,
     /// Lo aprendido del usuario (vacío por defecto): excepciones, palabras propias, orden.
     profile: Arc<PersonalProfile>,
     /// Nombres del usuario (`nombres.txt`): mandan sobre todo lo demás.
     user_names: Arc<Names>,
+    /// Perfiles y nombres de los idiomas que no están activos.
+    stash_profiles: Vec<(Language, Arc<PersonalProfile>)>,
+    stash_names: Vec<(Language, Arc<Names>)>,
+    /// Detección del idioma por oración (S18c): opt-in y solo con dos idiomas cargados.
+    detect: bool,
+    detector: Detector,
+    /// Idioma con el que se hizo la corrección sin resolver (puede haber cambiado desde entonces).
+    unconfirmed_lang: Language,
+}
+
+/// `¿¡` y los errores de tecleo (teclado y reglas del español) solo valen en es-419.
+fn effective_config(mut config: EngineConfig, language: Language) -> EngineConfig {
+    if language != Language::Es419 {
+        config.auto_close = false;
+        config.retro_open = false;
+        config.typos = TyposMode::Off;
+    }
+    config
+}
+
+fn stash_put<T>(stash: &mut Vec<(Language, T)>, language: Language, value: T) {
+    stash.retain(|(l, _)| *l != language);
+    stash.push((language, value));
+}
+
+fn stash_take<T: Default>(stash: &mut Vec<(Language, T)>, language: Language) -> T {
+    match stash.iter().position(|(l, _)| *l == language) {
+        Some(i) => stash.swap_remove(i).1,
+        None => T::default(),
+    }
 }
 
 impl Engine {
@@ -196,8 +232,10 @@ impl Engine {
 
     pub fn with_config(dictionary: Dictionary, config: EngineConfig) -> Self {
         Self {
+            config: effective_config(config, dictionary.language()),
+            base_config: config,
             dictionary,
-            config,
+            others: Vec::new(),
             word: String::new(),
             line: Line::default(),
             sentence: Sentence::default(),
@@ -211,29 +249,155 @@ impl Engine {
             signals: Vec::new(),
             profile: Arc::default(),
             user_names: Arc::default(),
+            stash_profiles: Vec::new(),
+            stash_names: Vec::new(),
+            detect: false,
+            detector: Detector::default(),
+            unconfirmed_lang: Language::Es419,
+        }
+    }
+
+    /// Idioma activo.
+    pub fn language(&self) -> Language {
+        self.dictionary.language()
+    }
+
+    /// Añade el diccionario de otro idioma (o sustituye el ya cargado de ese idioma) sin
+    /// activarlo. Si es el del idioma activo, se cambia en caliente sin tocar el estado de escritura.
+    pub fn add_dictionary(&mut self, dictionary: Dictionary) {
+        let language = dictionary.language();
+        if language == self.dictionary.language() {
+            self.dictionary = dictionary;
+        } else {
+            self.others.retain(|d| d.language() != language);
+            self.others.push(dictionary);
+        }
+    }
+
+    /// ¿Hay un diccionario cargado para este idioma (activo o no)?
+    pub fn has_language(&self, language: Language) -> bool {
+        language == self.dictionary.language()
+            || self.others.iter().any(|d| d.language() == language)
+    }
+
+    /// Cambia el idioma activo. `false` (y nada cambia) si ese idioma no está cargado. La
+    /// corrección pendiente se resuelve con el idioma antiguo y se olvida lo escrito en curso.
+    pub fn set_language(&mut self, language: Language) -> bool {
+        let current = self.dictionary.language();
+        if language == current {
+            return true;
+        }
+        let Some(pos) = self.others.iter().position(|d| d.language() == language) else {
+            return false;
+        };
+        self.resolve(false);
+        self.forget(false);
+        self.undo = None;
+        self.unconfirmed_prev = None;
+        self.detector.end_sentence();
+        self.activate(pos, current, language);
+        true
+    }
+
+    /// Cambia el diccionario, el perfil, los nombres y la configuración efectiva al idioma `language`
+    /// (en `others[pos]`). No toca el estado de escritura.
+    fn activate(&mut self, pos: usize, current: Language, language: Language) {
+        let next = self.others.swap_remove(pos);
+        let old = std::mem::replace(&mut self.dictionary, next);
+        self.others.push(old);
+        let profile = stash_take(&mut self.stash_profiles, language);
+        let names = stash_take(&mut self.stash_names, language);
+        let old_profile = std::mem::replace(&mut self.profile, profile);
+        let old_names = std::mem::replace(&mut self.user_names, names);
+        stash_put(&mut self.stash_profiles, current, old_profile);
+        stash_put(&mut self.stash_names, current, old_names);
+        self.config = effective_config(self.base_config, language);
+    }
+
+    /// Activa o desactiva la detección del idioma por oración (S18c). Solo actúa con los dos
+    /// idiomas cargados. Es pegajosa: no vuelve sola al idioma de la aplicación hasta que se
+    /// cambie de aplicación o de configuración (`set_language`).
+    pub fn set_detect(&mut self, on: bool) {
+        self.detect = on;
+        self.detector.end_sentence();
+    }
+
+    fn detecting(&self) -> bool {
+        self.detect && !self.others.is_empty()
+    }
+
+    /// Veto de la detección: la oración es del otro idioma (o lo parece), así que no se abre `¿`,
+    /// ni se corrigen typos ni se aplica contexto aprendido.
+    fn vetoed(&self) -> bool {
+        self.detecting() && self.detector.contradicts(self.dictionary.language())
+    }
+
+    /// Cambio decidido por la detección: no olvida lo escrito (la `Line` y la oración hacen falta
+    /// para deshacer y para `¿`), y la corrección pendiente conserva su idioma.
+    fn switch_detected(&mut self, language: Language) {
+        let current = self.dictionary.language();
+        if language == current {
+            return;
+        }
+        if let Some(pos) = self.others.iter().position(|d| d.language() == language) {
+            self.activate(pos, current, language);
+        }
+    }
+
+    /// Sustituye el perfil personal de un idioma (el activo o uno en espera).
+    pub fn set_profile_for(&mut self, language: Language, profile: Arc<PersonalProfile>) {
+        if language == self.dictionary.language() {
+            self.profile = profile;
+        } else {
+            stash_put(&mut self.stash_profiles, language, profile);
+        }
+    }
+
+    /// Sustituye los nombres del usuario de un idioma (solo es-419 los usa hoy).
+    pub fn set_user_names_for(&mut self, language: Language, names: Arc<Names>) {
+        if language == self.dictionary.language() {
+            self.user_names = names;
+        } else {
+            stash_put(&mut self.stash_names, language, names);
         }
     }
 
     /// Sustituye los nombres del usuario (`nombres.txt`). Solo cambia el puntero.
     pub fn set_user_names(&mut self, names: Arc<Names>) {
-        self.user_names = names;
+        let language = self.dictionary.language();
+        self.set_user_names_for(language, names);
     }
 
     /// Sustituye el perfil personal. Solo cambia el puntero: no toca el estado de escritura.
     pub fn set_profile(&mut self, profile: Arc<PersonalProfile>) {
-        self.profile = profile;
+        let language = self.dictionary.language();
+        self.set_profile_for(language, profile);
     }
 
     /// Recoge (y vacía) las señales de aprendizaje acumuladas.
     pub fn drain_signals(&mut self) -> Vec<Signal> {
         std::mem::take(&mut self.signals)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect()
+    }
+
+    /// Como [`Engine::drain_signals`], con el idioma en que se emitió cada señal
+    /// (cada idioma aprende en su propia base).
+    pub fn drain_signals_tagged(&mut self) -> Vec<(Language, Signal)> {
+        std::mem::take(&mut self.signals)
     }
 
     fn emit(&mut self, signal: Signal) {
+        let language = self.dictionary.language();
+        self.emit_as(language, signal);
+    }
+
+    fn emit_as(&mut self, language: Language, signal: Signal) {
         if self.signals.len() >= MAX_SIGNALS {
             self.signals.remove(0);
         }
-        self.signals.push(signal);
+        self.signals.push((language, signal));
     }
 
     /// Palabra anterior (en minúsculas) si `segs[at]` va justo tras «palabra + un espacio» y
@@ -278,19 +442,26 @@ impl Engine {
         let Some((typed, fixed, kind)) = self.unconfirmed.take() else {
             return;
         };
+        let lang = self.unconfirmed_lang;
         if let Some(prev) = prev {
-            self.emit(Signal::ContextChoice {
-                prev,
-                typed: typed.clone(),
-                form: fixed.clone(),
-                undone,
-            });
+            self.emit_as(
+                lang,
+                Signal::ContextChoice {
+                    prev,
+                    typed: typed.clone(),
+                    form: fixed.clone(),
+                    undone,
+                },
+            );
         }
-        self.emit(if undone {
-            Signal::CorrectionUndone { typed, fixed, kind }
-        } else {
-            Signal::CorrectionKept { typed, fixed, kind }
-        });
+        self.emit_as(
+            lang,
+            if undone {
+                Signal::CorrectionUndone { typed, fixed, kind }
+            } else {
+                Signal::CorrectionKept { typed, fixed, kind }
+            },
+        );
     }
 
     /// Activa o desactiva la autocorrección. Los comandos explícitos siguen funcionando.
@@ -304,7 +475,8 @@ impl Engine {
     /// Cambia las opciones. Los cierres pendientes se olvidan.
     pub fn set_config(&mut self, config: EngineConfig) {
         self.resolve(false);
-        self.config = config;
+        self.base_config = config;
+        self.config = effective_config(config, self.dictionary.language());
         self.ahead.clear();
         self.undo = None;
     }
@@ -344,7 +516,7 @@ impl Engine {
                 ) => self.undo_by_backspace(u),
                 _ => self.backspace(),
             },
-            InputEvent::Char(c) if is_word_char(c) => {
+            InputEvent::Char(c) if self.is_word_char(c) => {
                 if self.word.is_empty() {
                     self.resume_adjacent_word();
                 }
@@ -394,8 +566,31 @@ impl Engine {
         Vec::new()
     }
 
-    /// Cierra la palabra en curso por un delimitador y decide si corregirla.
+    /// Cierra la palabra en curso por un delimitador y decide si corregirla. Con la detección
+    /// activa, la palabra cuenta como evidencia de idioma, pero **se corrige con el idioma que
+    /// había**: el cambio vale desde la palabra siguiente.
     fn finish_word(&mut self, delimiter: char) -> Vec<EditAction> {
+        let mut decided = None;
+        if self.detecting() {
+            let current = self.dictionary.language();
+            if matches!(delimiter, '\u{bf}' | '\u{a1}') {
+                decided = self.detector.inverted_sign(current);
+            } else if !self.word.is_empty() {
+                decided = self.detector.observe(&self.word, current);
+            }
+        }
+        let end_of_sentence = matches!(delimiter, '.' | '!' | '?' | '\n' | '\r');
+        let actions = self.finish_word_in(delimiter);
+        if end_of_sentence {
+            self.detector.end_sentence();
+        }
+        if let Some(language) = decided {
+            self.switch_detected(language);
+        }
+        actions
+    }
+
+    fn finish_word_in(&mut self, delimiter: char) -> Vec<EditAction> {
         if matches!(delimiter, '\n' | '\r') {
             return self.forget(true);
         }
@@ -419,6 +614,15 @@ impl Engine {
                     explicit = true;
                     Some((fixed, Origin::Auto))
                 }
+                // `i.e.` y siglas de una letra: en inglés `i.` no es el pronombre.
+                None if delimiter == '.'
+                    && typed.chars().count() == 1
+                    && self.dictionary.language() == Language::EnUs =>
+                {
+                    None
+                }
+                // `dogs'` o una comilla pegada a la palabra: ante la duda, nada.
+                None if typed.chars().last().is_some_and(is_apostrophe) => None,
                 None => match self.dictionary.lookup(&typed) {
                     Lookup::Unambiguous(fixed) => Some((fixed, Origin::Auto)),
                     Lookup::Unknown => {
@@ -440,6 +644,7 @@ impl Engine {
         let fixed = match fixed {
             None if unknown
                 && self.config.typos == TyposMode::Auto
+                && !self.vetoed()
                 && !explicit
                 && !protected
                 && !resumed
@@ -460,7 +665,7 @@ impl Engine {
         // Contexto aprendido (S13): `todo esta` → `todo está`, solo con confianza alta.
         let mut ctx_prev = None;
         let fixed = match fixed {
-            None if !unknown && self.dictionary.is_context_word(&typed) => self
+            None if !unknown && !self.vetoed() && self.dictionary.is_context_word(&typed) => self
                 .context_before(self.line.segs.len())
                 .and_then(|prev| {
                     let form = self.profile.context_fix(&prev, &typed)?;
@@ -541,6 +746,7 @@ impl Engine {
             });
             self.unconfirmed_prev = if signal.is_some() { ctx_prev } else { None };
             self.unconfirmed = signal;
+            self.unconfirmed_lang = self.dictionary.language();
         }
         self.drop_stale_closers();
         actions
@@ -766,6 +972,7 @@ impl Engine {
         let mut cycle = self.dictionary.cycle_forms(&typed);
         if cycle.is_empty()
             && self.config.typos != TyposMode::Off
+            && !self.vetoed()
             && matches!(self.dictionary.lookup(&typed), Lookup::Unknown)
             && !self.dictionary.is_name(&typed)
             && !self.profile.knows(&typed)
@@ -809,6 +1016,7 @@ impl Engine {
         self.unconfirmed_prev = None;
         if next != typed {
             self.unconfirmed = Some((typed.clone(), next.clone(), FixKind::Cycle));
+            self.unconfirmed_lang = self.dictionary.language();
             self.unconfirmed_prev = prev;
         }
         self.undo = Some(Undo {
@@ -836,6 +1044,7 @@ impl Engine {
         delimiter: char,
     ) -> Option<Vec<EditAction>> {
         if !self.config.retro_open
+            || self.vetoed()
             || !matches!(delimiter, '?' | '!')
             || self.sentence.opener().is_some()
             || !self.ahead.is_empty()
@@ -972,9 +1181,15 @@ impl Engine {
     }
 }
 
-/// ¿Forma parte de una palabra? (solo letras; el resto delimita.)
-fn is_word_char(c: char) -> bool {
-    c.is_alphabetic()
+impl Engine {
+    /// ¿Forma parte de una palabra? Letras; en inglés también el apóstrofo tras una letra
+    /// (`don't`). El resto delimita.
+    fn is_word_char(&self, c: char) -> bool {
+        c.is_alphabetic()
+            || (is_apostrophe(c)
+                && self.dictionary.language() == Language::EnUs
+                && self.word.chars().last().is_some_and(char::is_alphabetic))
+    }
 }
 
 /// `form` con la capitalización de `typed` (`ESTA` → `ESTÁ`, `Esta` → `Está`).
@@ -2203,5 +2418,259 @@ mod tests {
             crate::sim::run_script(&mut e, "porqeu{ciclar}").text(),
             "porqeu"
         );
+    }
+
+    // ---- Inglés (S17a) ----
+
+    fn english() -> Engine {
+        let words = [
+            "don't", "it's", "its", "I", "I'm", "we'll", "well", "Monday", "the", "dogs", "cat",
+        ];
+        let d = Dictionary::from_words_in(Language::EnUs, words);
+        let mut e = Engine::with_config(
+            d,
+            EngineConfig {
+                auto_close: true,
+                retro_open: true,
+                ..EngineConfig::default()
+            },
+        );
+        e.set_user_names(Arc::default());
+        e
+    }
+
+    fn en(text: &str) -> String {
+        let mut e = english();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, text);
+        screen
+    }
+
+    #[test]
+    fn ingles_corrige_contracciones_sin_apostrofo() {
+        assert_eq!(en("i dont know "), "I don't know ");
+        assert_eq!(en("im here "), "I'm here ");
+        assert_eq!(en("monday "), "Monday ");
+    }
+
+    #[test]
+    fn ingles_respeta_lo_valido_y_lo_ambiguo() {
+        // `its`/`it's` y `well`/`we'll` son válidas tal cual: no se tocan.
+        assert_eq!(en("its fine "), "its fine ");
+        assert_eq!(en("well see "), "well see ");
+        assert_eq!(en("the cat "), "the cat ");
+    }
+
+    #[test]
+    fn ingles_acepta_el_apostrofo_escrito_y_no_toca_comillas() {
+        assert_eq!(en("don't "), "don't ");
+        assert_eq!(en("it's "), "it's ");
+        assert_eq!(en("don\u{2019}t "), "don\u{2019}t ");
+        // comilla o posesivo pegado al final: nada.
+        assert_eq!(en("dogs' "), "dogs' ");
+        assert_eq!(en("'dont' "), "'dont' ");
+    }
+
+    #[test]
+    fn ingles_no_inserta_signos_del_espanol() {
+        assert_eq!(en("how are you? "), "how are you? ");
+        assert_eq!(en("wow! "), "wow! ");
+        let mut e = english();
+        assert!(e.on_event(InputEvent::Char('\u{bf}')).is_empty());
+    }
+
+    #[test]
+    fn espanol_sigue_igual_con_apostrofo_como_delimitador() {
+        let mut e = engine();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "la accion's ");
+        assert_eq!(screen, "la acción's ");
+    }
+
+    // ---- Varios idiomas y cambio en caliente (S18a) ----
+
+    fn bilingual() -> Engine {
+        let mut e = Engine::with_config(
+            Dictionary::toy_es(),
+            EngineConfig {
+                auto_close: true,
+                retro_open: true,
+                ..EngineConfig::default()
+            },
+        );
+        e.add_dictionary(Dictionary::from_words_in(
+            Language::EnUs,
+            ["don't", "I", "I'm", "the", "cat"],
+        ));
+        e
+    }
+
+    #[test]
+    fn cambia_de_idioma_en_caliente_y_conserva_la_configuracion_pedida() {
+        let mut e = bilingual();
+        assert_eq!(e.language(), Language::Es419);
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "que? ");
+        assert_eq!(screen, "¿qué? ", "en español abre ¿ retroactivamente");
+
+        assert!(e.set_language(Language::EnUs));
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "i dont know? ");
+        assert_eq!(
+            screen, "I don't know? ",
+            "en inglés: sin ¿ y con contracciones"
+        );
+
+        assert!(e.set_language(Language::Es419));
+        // Tras cambiar no se sabe dónde empieza la oración: hace falta un inicio fiable.
+        e.on_event(InputEvent::ResetAtStart);
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "que? ");
+        assert_eq!(screen, "¿qué? ", "al volver a es-419 recupera ¿");
+    }
+
+    #[test]
+    fn set_language_a_un_idioma_no_cargado_no_cambia_nada() {
+        let mut e = engine();
+        assert!(!e.has_language(Language::EnUs));
+        assert!(!e.set_language(Language::EnUs));
+        assert_eq!(e.language(), Language::Es419);
+        assert!(e.set_language(Language::Es419));
+    }
+
+    #[test]
+    fn cambiar_de_idioma_olvida_lo_escrito_y_resuelve_la_correccion_pendiente() {
+        let mut e = bilingual();
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "accion "); // corrige y queda sin confirmar
+        assert_eq!(screen, "acción ");
+        e.set_language(Language::EnUs);
+        let signals = e.drain_signals_tagged();
+        assert!(
+            signals.iter().all(|(l, _)| *l == Language::Es419),
+            "la señal pendiente se emite con el idioma antiguo: {signals:?}"
+        );
+        assert!(
+            signals
+                .iter()
+                .any(|(_, s)| matches!(s, Signal::CorrectionKept { .. }))
+        );
+        // lo escrito en curso se olvidó: la palabra nueva empieza limpia
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "im ");
+        assert_eq!(screen, "I'm ");
+    }
+
+    #[test]
+    fn senales_y_perfiles_van_por_idioma() {
+        let mut e = bilingual();
+        e.set_language(Language::EnUs);
+        let mut screen = String::new();
+        screen_after(&mut e, &mut screen, "dont ");
+        e.on_event(InputEvent::Reset);
+        e.set_language(Language::Es419);
+        let tagged = e.drain_signals_tagged();
+        assert!(!tagged.is_empty());
+        assert!(
+            tagged.iter().all(|(l, _)| *l == Language::EnUs),
+            "{tagged:?}"
+        );
+
+        // un perfil guardado para el otro idioma se activa al cambiar, y no contamina al actual
+        let profile = Arc::new(PersonalProfile::new([], ["zzz".to_string()], []));
+        e.set_profile_for(Language::EnUs, profile);
+        assert!(!e.profile.knows("zzz"));
+        e.set_language(Language::EnUs);
+        assert!(e.profile.knows("zzz"));
+        e.set_language(Language::Es419);
+        assert!(!e.profile.knows("zzz"));
+    }
+
+    // ---- Detección por oración (S18c) ----
+
+    fn detecting() -> Engine {
+        let mut e = bilingual();
+        e.add_dictionary(Dictionary::from_words_in(
+            Language::EnUs,
+            ["don't", "I", "I'm", "the", "cat", "is", "on", "dog"],
+        ));
+        e.set_detect(true);
+        e
+    }
+
+    fn typed_in(e: &mut Engine, text: &str) -> String {
+        let mut screen = String::new();
+        screen_after(e, &mut screen, text);
+        screen
+    }
+
+    #[test]
+    fn la_deteccion_cambia_al_ingles_y_deja_de_abrir_signos() {
+        let mut e = detecting();
+        e.on_event(InputEvent::ResetAtStart);
+        // `the` y `is` suman en inglés: tras ellas el motor ya es inglés
+        assert_eq!(typed_in(&mut e, "the cat is here? "), "the cat is here? ");
+        assert_eq!(e.language(), Language::EnUs);
+    }
+
+    #[test]
+    fn la_deteccion_apagada_no_cambia_nada() {
+        let mut e = detecting();
+        e.set_detect(false);
+        e.on_event(InputEvent::ResetAtStart);
+        assert_eq!(typed_in(&mut e, "the cat is here? "), "¿the cat is here? ");
+        assert_eq!(e.language(), Language::Es419);
+    }
+
+    #[test]
+    fn el_veto_evita_abrir_con_una_sola_palabra_inglesa() {
+        let mut e = detecting();
+        e.on_event(InputEvent::ResetAtStart);
+        assert_eq!(typed_in(&mut e, "the? "), "the? ");
+        assert_eq!(
+            e.language(),
+            Language::Es419,
+            "una palabra no cambia el idioma"
+        );
+        // la oración siguiente, española, vuelve a abrir
+        e.on_event(InputEvent::ResetAtStart);
+        assert_eq!(typed_in(&mut e, "que? "), "¿qué? ");
+    }
+
+    #[test]
+    fn el_idioma_decidido_es_pegajoso_pero_set_language_lo_reinicia() {
+        let mut e = detecting();
+        typed_in(&mut e, "the cat is here. ");
+        assert_eq!(e.language(), Language::EnUs);
+        typed_in(&mut e, "ok. ");
+        assert_eq!(
+            e.language(),
+            Language::EnUs,
+            "Enter/oraciones no vuelven solos"
+        );
+        assert!(e.set_language(Language::Es419));
+        assert_eq!(e.language(), Language::Es419);
+    }
+
+    #[test]
+    fn el_cambio_no_borra_lo_escrito_ni_cambia_el_idioma_de_la_senal_pendiente() {
+        let mut e = detecting();
+        e.on_event(InputEvent::ResetAtStart);
+        typed_in(&mut e, "accion the is "); // corrige `accion` (es) y luego cambia a inglés
+        assert_eq!(e.language(), Language::EnUs);
+        e.on_event(InputEvent::Reset);
+        let tagged = e.drain_signals_tagged();
+        let kept = tagged
+            .iter()
+            .find(|(_, s)| matches!(s, Signal::CorrectionKept { .. }));
+        assert_eq!(kept.map(|(l, _)| *l), Some(Language::Es419), "{tagged:?}");
+    }
+
+    #[test]
+    fn sin_segundo_idioma_la_deteccion_no_hace_nada() {
+        let mut e = engine();
+        e.set_detect(true);
+        assert_eq!(typed_in(&mut e, "the cat is here "), "the cat is here ");
+        assert_eq!(e.language(), Language::Es419);
     }
 }

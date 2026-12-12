@@ -3,7 +3,7 @@
 #   .\scripts\release.ps1                # completo
 #   .\scripts\release.ps1 -SkipChecks    # omite fmt/clippy/tests (solo para iterar)
 #   .\scripts\release.ps1 -AllowDirty    # permite árbol git con cambios (solo para pruebas)
-#   .\scripts\release.ps1 -UpdateHash    # acepta un diccionario nuevo y actualiza data\es-419\esgdict.sha256
+#   .\scripts\release.ps1 -UpdateHash    # acepta un diccionario nuevo y actualiza data\<idioma>\esgdict.sha256
 param([switch]$SkipChecks, [switch]$AllowDirty, [switch]$UpdateHash)
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -26,15 +26,22 @@ Run { cargo build --release -p esgram-desktop -p esgram-cli }
 Push-Location app
 try { Run { npx tauri build --no-bundle } } finally { Pop-Location }
 
-Step "Diccionario"
-if (-not (Test-Path data\build\rla-es)) { Run { cargo run -q --release -p esgram-dict-tools --bin esgram-dict -- fetch } }
-Run { cargo run -q --release -p esgram-dict-tools --bin esgram-dict -- build }
-$dict = "data\build\es-419.esgdict"
-$hash = (Get-FileHash $dict -Algorithm SHA256).Hash.ToLower()
-$pinned = ((Get-Content data\es-419\esgdict.sha256 -Raw).Trim() -split '\s+')[0]
-if ($UpdateHash) { "$hash  es-419.esgdict" | Set-Content data\es-419\esgdict.sha256 -Encoding ascii; $pinned = $hash }
-if ($hash -ne $pinned) { throw "el diccionario cambió (sha256 $hash, esperado $pinned). Revísalo y usa -UpdateHash si es intencionado." }
-Write-Host "es-419.esgdict sha256 $hash (coincide)"
+Step "Diccionarios"
+foreach ($lang in "es-419", "en-US") {
+    $sources = "data\$lang\SOURCES.toml"
+    $first = (Select-String -Path $sources -Pattern '^file = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+    if (-not (Test-Path (Join-Path data\build $first.Split('/')[0])) -and -not (Test-Path (Join-Path data\build $first))) {
+        Run { cargo run -q --release -p esgram-dict-tools --bin esgram-dict -- fetch --lang $lang }
+    }
+    Run { cargo run -q --release -p esgram-dict-tools --bin esgram-dict -- build --lang $lang }
+    $dict = "data\build\$lang.esgdict"
+    $hash = (Get-FileHash $dict -Algorithm SHA256).Hash.ToLower()
+    $hashFile = "data\$lang\esgdict.sha256"
+    $pinned = ((Get-Content $hashFile -Raw).Trim() -split '\s+')[0]
+    if ($UpdateHash) { "$hash  $lang.esgdict" | Set-Content $hashFile -Encoding ascii; $pinned = $hash }
+    if ($hash -ne $pinned) { throw "el diccionario $lang cambió (sha256 $hash, esperado $pinned). Revísalo y usa -UpdateHash si es intencionado." }
+    Write-Host "$lang.esgdict sha256 $hash (coincide)"
+}
 
 Step "Instalador"
 $iscc = @("$env:ProgramFiles\Inno Setup 6\ISCC.exe", "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1

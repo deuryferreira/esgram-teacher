@@ -10,9 +10,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use esgram_desktop::fx::FxHandle;
 use esgram_platform_win::config::{self, Config, ReloadState};
+use esgram_platform_win::learn::LearnHandles;
 use esgram_platform_win::runner::Control;
 use esgram_platform_win::{disable_gate, exclusion_reason, is_active, is_excluded, wake};
-use esgram_store::WriterHandle;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -48,6 +48,15 @@ pub const NOTICE_FAILSAFE: usize = 2;
 pub const NOTICE_INJECT_FAILED: usize = 3;
 pub const NOTICE_RESTART: usize = 4;
 pub const NOTICE_LEARN_FAILED: usize = 5;
+pub const NOTICE_LANG_ES: usize = 6;
+pub const NOTICE_LANG_EN: usize = 7;
+
+/// ¿El idioma activo es inglés? (lo publica el bucle con `Notice::Language`.)
+static LANG_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lang_en() -> bool {
+    LANG_EN.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 const TIMER_ID: usize = 1;
 const ID_AUTO: usize = 1;
@@ -58,11 +67,12 @@ const ID_FORGET: usize = 5;
 const ID_NAMES: usize = 6;
 const ID_RESTART: usize = 7;
 const ID_SETTINGS: usize = 8;
+const ID_LANGUAGE: usize = 9;
 const ERROR_ICON_SECS: u64 = 5;
 
 struct App {
     tx: Sender<Control>,
-    learn: WriterHandle,
+    learn: LearnHandles,
     fx: FxHandle,
     config: Config,
     config_path: PathBuf,
@@ -203,7 +213,12 @@ fn current_state(app: &App) -> (IconState, String) {
         };
         return (IconState::Excluded, tip);
     }
-    (IconState::Active, "ESGRAM: activo".into())
+    let tip = if lang_en() {
+        "ESGRAM: activo · English (US)"
+    } else {
+        "ESGRAM: activo"
+    };
+    (IconState::Active, tip.into())
 }
 
 /// Redibuja el icono solo si cambió el estado o el texto.
@@ -284,6 +299,11 @@ fn show_menu(hwnd: HWND) {
         let folder = wide("Abrir carpeta de configuración");
         let forget = wide("Borrar lo aprendido…");
         let names_label = wide("Editar nombres…");
+        let language_label = wide(if lang_en() {
+            "Cambiar a español"
+        } else {
+            "Cambiar a English (US)"
+        });
         let restart_label = wide("Reiniciar ESGRAM");
         let quit_label = wide("Salir");
         let flags = if is_active() {
@@ -293,6 +313,7 @@ fn show_menu(hwnd: HWND) {
         };
         AppendMenuW(menu, flags, ID_AUTO, auto.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, ID_LANGUAGE, language_label.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_SETTINGS, settings.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_CONFIG, cfg.as_ptr());
         AppendMenuW(menu, MF_STRING, ID_FOLDER, folder.as_ptr());
@@ -317,6 +338,7 @@ fn show_menu(hwnd: HWND) {
         DestroyMenu(menu);
         match cmd as usize {
             ID_AUTO => send(Control::SetAuto(!is_active())),
+            ID_LANGUAGE => send(Control::ToggleLanguage),
             ID_SETTINGS => open_settings(),
             ID_CONFIG => {
                 if let Some(p) = APP.with(|a| a.borrow().as_ref().map(|x| x.config_path.clone())) {
@@ -540,6 +562,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_NOTICE => {
             match w {
+                NOTICE_LANG_ES | NOTICE_LANG_EN => {
+                    LANG_EN.store(w == NOTICE_LANG_EN, std::sync::atomic::Ordering::SeqCst);
+                }
                 NOTICE_FAILSAFE => balloon(
                     hwnd,
                     "ESGRAM en pausa",
@@ -625,7 +650,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 /// Crea la ventana oculta, el icono y el temporizador. Devuelve el `HWND` como entero.
 pub fn create(
     tx: Sender<Control>,
-    learn: WriterHandle,
+    learn: LearnHandles,
     fx: FxHandle,
     config: Config,
     config_path: PathBuf,

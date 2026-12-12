@@ -1,0 +1,48 @@
+# Excepciones curadas de en-US (formato en crates/dictionary/src/overrides.rs). Aquí `escrito` es la
+# palabra SIN apóstrofo, tal como se teclea; en inglés las formas conservan mayúsculas (`I'm`).
+# Criterio para `auto`: lo escrito sin apóstrofo casi nunca es lo que se quiere. Las entradas cuyo
+# `escrito` no es palabra (dont, im...) las resolvería ya el índice; se listan igual como seguro y
+# porque `cant`, `wont`, `hes`... sí son palabras válidas y sin esta regla no se corregirían.
+# Si ambas lecturas son frecuentes (its/it's, well/we'll...) va `ciclo`: nunca se autocorrige.
+
+# --- auto: negaciones ---
+dont	auto	don't
+doesnt	auto	doesn't
+didnt	auto	didn't
+isnt	auto	isn't
+arent	auto	aren't
+wasnt	auto	wasn't
+werent	auto	weren't
+havent	auto	haven't
+hasnt	auto	hasn't
+wouldnt	auto	wouldn't
+couldnt	auto	couldn't
+shouldnt	auto	shouldn't
+cant	auto	can't
+wont	auto	won't
+
+# --- auto: el pronombre `I` (el léxico trae también la `i` minúscula, número romano) ---
+i	auto	I
+
+# --- auto: pronombre + verbo sin ambigüedad ---
+im	auto	I'm
+ive	auto	I've
+youre	auto	you're
+theyre	auto	they're
+youve	auto	you've
+weve	auto	we've
+thats	auto	that's
+whats	auto	what's
+hes	auto	he's
+shes	auto	she's
+
+# --- ciclo: la forma sin apóstrofo también es una palabra común ---
+its	ciclo	it's, its
+well	ciclo	we'll, well
+were	ciclo	we're, were
+ill	ciclo	I'll, ill
+id	ciclo	I'd, id
+hell	ciclo	he'll, hell
+shell	ciclo	she'll, shell
+wed	ciclo	we'd, wed
+lets	ciclo	let's, lets

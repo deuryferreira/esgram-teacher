@@ -27,7 +27,7 @@ mod app {
     use std::ptr::null_mut;
     use std::sync::mpsc::channel;
 
-    use esgram_dictionary::{Dictionary, Overrides};
+    use esgram_dictionary::{Dictionary, Language, Overrides};
     use esgram_engine::Engine;
     use esgram_platform_win::config::{self, Config, DEFAULT_TOML, NAMES_TEMPLATE};
     use esgram_platform_win::runner::{Control, Notice, run};
@@ -89,6 +89,47 @@ mod app {
                 Err(e) => (esgram_dictionary::Names::new(), Some(e.to_string())),
             },
             Err(_) => (esgram_dictionary::Names::new(), None),
+        }
+    }
+
+    const LANGUAGES: [Language; 2] = [Language::Es419, Language::EnUs];
+
+    /// Carga un diccionario con sus excepciones (y los nombres propios curados, solo en es-419).
+    fn load_pack(language: Language, path: &Path) -> Result<Dictionary, String> {
+        let d = Dictionary::load(path)
+            .map_err(|e| e.to_string())?
+            .with_language(language);
+        Ok(match language {
+            Language::Es419 => d
+                .with_overrides(Overrides::builtin_es_419())
+                .with_names(esgram_dictionary::Names::builtin_es_419()),
+            Language::EnUs => d.with_overrides(Overrides::builtin_en_us()),
+        })
+    }
+
+    /// Carga en segundo plano los demás idiomas instalados y se los pasa al bucle: así se puede
+    /// cambiar de idioma sin reiniciar y el arranque no espera. Si falta o falla, se omite.
+    fn load_other_languages(
+        config: &Config,
+        config_dir: &Path,
+        tx: &std::sync::mpsc::Sender<Control>,
+    ) {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        for language in LANGUAGES.into_iter().filter(|l| *l != config.language) {
+            let candidates = config.dictionary_candidates_for(language, &exe_dir, config_dir);
+            let tx = tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("esgram-dict".into())
+                .spawn(move || {
+                    if let Some(path) = candidates.iter().find(|p| p.is_file())
+                        && let Ok(d) = load_pack(language, path)
+                    {
+                        let _ = tx.send(Control::AddDictionary(Box::new(d)));
+                    }
+                });
         }
     }
 
@@ -200,24 +241,25 @@ mod app {
             Err(tried) => {
                 let list: Vec<String> = tried.iter().map(|p| p.display().to_string()).collect();
                 message_box(&format!(
-                    "No se encontró el diccionario es-419.esgdict.\nRutas probadas:\n{}",
+                    "No se encontró el diccionario {}.\nRutas probadas:\n{}",
+                    esgram_platform_win::config::dictionary_file(config.language),
                     list.join("\n")
                 ));
                 return;
             }
         };
-        let dictionary = match Dictionary::load(&dict_path) {
-            Ok(d) => d.with_overrides(Overrides::builtin_es_419()),
+        let dictionary = match load_pack(config.language, &dict_path) {
+            Ok(d) => d,
             Err(e) => {
                 message_box(&format!("No se pudo cargar {}:\n{e}", dict_path.display()));
                 return;
             }
         };
-        let dictionary = dictionary.with_names(esgram_dictionary::Names::builtin_es_419());
+        // `nombres.txt` es de es-419: el motor lo guarda aunque el idioma activo sea otro.
         let names_path = paths::names_path();
         let (user_names, names_error) = load_names(&names_path);
         let mut engine = Engine::with_config(dictionary, config.engine_config());
-        engine.set_user_names(std::sync::Arc::new(user_names));
+        engine.set_user_names_for(Language::Es419, std::sync::Arc::new(user_names));
         let hook = match start() {
             Ok(h) => h,
             Err(e) => {
@@ -232,21 +274,32 @@ mod app {
 
         let (tx, rx) = channel();
         // El escritor del aprendizaje: la base solo se crea cuando hay algo que guardar.
-        let profile_tx = tx.clone();
-        let writer = Writer::spawn_with(
-            paths::learn_path(),
-            |_| {
-                // El aviso se pide tras crear la ventana (ver más abajo).
-                LEARN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
-            },
-            move |learned| {
-                let _ = profile_tx.send(Control::SetProfile(std::sync::Arc::new(
-                    esgram_platform_win::learn::to_profile(learned),
-                )));
-            },
-            esgram_platform_win::learn::thresholds(&config.learning),
+        // Un escritor por idioma, cada uno con su base (`learn.db`, `learn-en-US.db`).
+        let writers: Vec<(Language, Writer)> = LANGUAGES
+            .into_iter()
+            .map(|language| {
+                let profile_tx = tx.clone();
+                let writer = Writer::spawn_with(
+                    paths::learn_path(language),
+                    |_| {
+                        // El aviso se pide tras crear la ventana (ver más abajo).
+                        LEARN_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    },
+                    move |learned| {
+                        let _ = profile_tx.send(Control::SetProfile(
+                            language,
+                            std::sync::Arc::new(esgram_platform_win::learn::to_profile(learned)),
+                        ));
+                    },
+                    esgram_platform_win::learn::thresholds(&config.learning),
+                );
+                (language, writer)
+            })
+            .collect();
+        let learn = esgram_platform_win::learn::LearnHandles::new(
+            writers.iter().map(|(l, w)| (*l, w.handle())).collect(),
         );
-        let learn = writer.handle();
+        load_other_languages(&config, &config_dir, &tx);
         let fx = esgram_desktop::fx::spawn(config.effects);
         let hwnd = tray::create(
             tx,
@@ -276,11 +329,13 @@ mod app {
                         Notice::Failsafe => tray::NOTICE_FAILSAFE,
                         Notice::InjectFailed(_) => tray::NOTICE_INJECT_FAILED,
                         Notice::NeedsRestart => tray::NOTICE_RESTART,
+                        Notice::Language(Language::EnUs) => tray::NOTICE_LANG_EN,
+                        Notice::Language(Language::Es419) => tray::NOTICE_LANG_ES,
                     };
                     tray::post(hwnd, tray::WM_NOTICE, code);
                 },
-                |record| {
-                    learn.send(record);
+                |language, record| {
+                    learn.send(language, record);
                     if LEARN_FAILED.swap(false, std::sync::atomic::Ordering::SeqCst) {
                         tray::post(hwnd, tray::WM_NOTICE, tray::NOTICE_LEARN_FAILED);
                     }
@@ -297,6 +352,6 @@ mod app {
         wake();
         let _ = runner.join();
         fx.shutdown();
-        drop(writer); // vacía el lote pendiente y cierra la base
+        drop(writers); // vacía el lote pendiente y cierra las bases
     }
 }

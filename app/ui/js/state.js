@@ -13,14 +13,14 @@ export async function load() {
   notify("reload");
 }
 
-/** Lee un valor efectivo: get("engine", "auto_close"). */
-export const get = (table, key) => state.data.values[table]?.[key];
+/** Lee un valor efectivo: get("engine", "auto_close"); `table = null` para claves de primer nivel (`language`). */
+export const get = (table, key) => (table == null ? state.data.values[key] : state.data.values[table]?.[key]);
 
 /** Guarda un cambio. Devuelve una promesa con `{ok}` o `{ok:false, message}`. */
 export function set(table, key, value) {
   const run = async () => {
     try {
-      state.data = await api.save([{ path: [table, key], value }], state.data.stamp);
+      state.data = await api.save([{ path: table == null ? [key] : [table, key], value }], state.data.stamp);
       notify();
       return { ok: true };
     } catch (e) {

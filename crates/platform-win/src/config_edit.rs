@@ -25,6 +25,7 @@ pub struct Change {
 }
 
 /// Únicas rutas que la UI puede escribir.
+/// Además, la clave de primer nivel `language` (ruta de un solo elemento).
 const ALLOWED: &[(&str, &str)] = &[
     ("engine", "autocorrect"),
     ("engine", "retro_open"),
@@ -35,6 +36,9 @@ const ALLOWED: &[(&str, &str)] = &[
     ("hotkeys", "toggle"),
     ("exclusions", "apps"),
     ("exclusions", "remove"),
+    ("languages", "detect"),
+    ("languages", "en-US"),
+    ("languages", "es-419"),
     ("startup", "enabled"),
     ("effects", "enabled"),
     ("effects", "style"),
@@ -76,6 +80,24 @@ pub fn apply_patch(text: &str, patch: &[Change]) -> Result<String, ConfigError> 
         .parse()
         .map_err(|e: toml_edit::TomlError| ConfigError::Syntax(e.to_string()))?;
     for change in patch {
+        if let [key] = change.path.as_slice()
+            && key == "language"
+        {
+            let new = to_toml(&change.value);
+            match doc.get_mut("language") {
+                Some(item) => {
+                    let mut v = new;
+                    if let Some(old) = item.as_value() {
+                        *v.decor_mut() = old.decor().clone();
+                    }
+                    *item = Item::Value(v);
+                }
+                None => {
+                    doc.insert("language", Item::Value(new));
+                }
+            }
+            continue;
+        }
         let [table, key] = change.path.as_slice() else {
             return Err(invalid("ruta de configuración no válida"));
         };
@@ -115,6 +137,61 @@ mod tests {
             path: vec![table.into(), key.into()],
             value,
         }
+    }
+
+    #[test]
+    fn idioma_por_aplicacion_se_escribe_en_su_lista() {
+        let out = apply_patch(
+            DEFAULT_TOML,
+            &[ch(
+                "languages",
+                "en-US",
+                Value::List(vec!["slack.exe".into()]),
+            )],
+        )
+        .unwrap();
+        assert!(out.contains("en-US  = [\"slack.exe\"]"), "{out}");
+        assert!(
+            out.contains("# idioma por aplicación"),
+            "conserva el comentario"
+        );
+        let c = config::parse(&out).unwrap();
+        assert_eq!(
+            c.language_for_app(Some("slack.exe")),
+            esgram_dictionary::Language::EnUs
+        );
+        // la misma app en las dos listas es un error y no se escribe
+        let dos = apply_patch(
+            &out,
+            &[ch(
+                "languages",
+                "es-419",
+                Value::List(vec!["slack.exe".into()]),
+            )],
+        );
+        assert!(dos.is_err());
+    }
+
+    #[test]
+    fn cambia_el_idioma_con_ruta_de_un_elemento() {
+        let patch = |v: &str| {
+            vec![Change {
+                path: vec!["language".into()],
+                value: Value::Str(v.into()),
+            }]
+        };
+        let out = apply_patch(DEFAULT_TOML, &patch("en-US")).unwrap();
+        assert!(out.contains("language = \"en-US\""));
+        assert!(
+            out.contains("o \"en-US\"; se aplica solo"),
+            "conserva el comentario"
+        );
+        assert!(apply_patch(DEFAULT_TOML, &patch("fr")).is_err());
+        let otra = vec![Change {
+            path: vec!["version".into()],
+            value: Value::Int(2),
+        }];
+        assert!(apply_patch(DEFAULT_TOML, &otra).is_err());
     }
 
     #[test]

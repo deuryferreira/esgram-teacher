@@ -145,9 +145,9 @@ mod live {
                     "aviso: el sistema tardó en responder; corrección desactivada (Ctrl+Shift+F9 la reactiva)."
                 ),
                 Notice::InjectFailed(code) => eprintln!("aviso: SendInput falló (error {code})"),
-                Notice::NeedsRestart => {}
+                Notice::NeedsRestart | Notice::Language(_) => {}
             },
-            |record| {
+            |_language, record| {
                 if o.verbose {
                     println!("aprendizaje: {record:?}");
                 }

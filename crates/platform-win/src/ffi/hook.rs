@@ -56,6 +56,10 @@ pub(crate) static GEN: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Último motivo de exclusión (vacío si no está excluido). Nunca contiene lo que se escribe.
 pub(crate) static REASON: Mutex<String> = Mutex::new(String::new());
+/// Programa en primer plano (nombre normalizado, p. ej. `slack.exe`), con un número de secuencia
+/// que sube cada vez que se publica. Se publica **antes** de bajar `EXCLUDED`: así, mientras no
+/// se sabe en qué programa se escribe, todo está excluido y no se corrige con el idioma de otro.
+pub(crate) static FG_APP: Mutex<(u64, Option<String>)> = Mutex::new((0, None));
 static LIST: RwLock<Option<ExclusionList>> = RwLock::new(None);
 static WORKER: Mutex<Option<Thread>> = Mutex::new(None);
 

@@ -6,7 +6,10 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
 use sha2::{Digest, Sha256};
+
+use crate::lang::Spec;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -27,8 +30,8 @@ struct Source {
 }
 
 /// Ejecuta `fetch` con la raíz del repositorio `root`.
-pub fn run(root: &Path) -> Result<()> {
-    let manifest_path = root.join("data/es-419/SOURCES.toml");
+pub fn run(root: &Path, spec: &Spec) -> Result<()> {
+    let manifest_path = root.join("data").join(spec.code).join("SOURCES.toml");
     let manifest: Manifest = toml::from_str(&fs::read_to_string(&manifest_path)?)?;
     let build_dir = root.join("data/build");
     fs::create_dir_all(&build_dir)?;
@@ -57,6 +60,9 @@ fn fetch_source(source: &Source, build_dir: &Path) -> Result<()> {
                     source.name, source.sha256
                 )
                 .into());
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
             }
             fs::write(&target, &bytes)?;
             println!("[{}] verificado ({} bytes)", source.name, bytes.len());
@@ -117,13 +123,31 @@ mod tests {
     }
 
     #[test]
-    fn manifiesto_del_repo_es_valido_y_tiene_hashes() {
-        let text = include_str!("../../../data/es-419/SOURCES.toml");
-        let manifest: Manifest = toml::from_str(text).unwrap();
-        assert!(!manifest.source.is_empty());
-        for s in &manifest.source {
-            assert_eq!(s.sha256.len(), 64, "hash inválido en {}", s.name);
-            assert!(s.url.starts_with("https://"), "URL no segura en {}", s.name);
+    fn manifiestos_del_repo_son_validos_y_tienen_hashes() {
+        let manifests = [
+            include_str!("../../../data/es-419/SOURCES.toml"),
+            include_str!("../../../data/en-US/SOURCES.toml"),
+        ];
+        for text in manifests {
+            let manifest: Manifest = toml::from_str(text).unwrap();
+            assert!(!manifest.source.is_empty());
+            for s in &manifest.source {
+                assert_eq!(s.sha256.len(), 64, "hash inválido en {}", s.name);
+                assert!(s.url.starts_with("https://"), "URL no segura en {}", s.name);
+            }
+        }
+    }
+
+    #[test]
+    fn las_fuentes_de_en_us_cubren_los_archivos_que_lee_build() {
+        let manifest: Manifest =
+            toml::from_str(include_str!("../../../data/en-US/SOURCES.toml")).unwrap();
+        let spec = Spec::find("en-US").unwrap();
+        for needed in [spec.aff, spec.dic, spec.freq] {
+            assert!(
+                manifest.source.iter().any(|s| s.file == needed),
+                "SOURCES.toml no descarga {needed}"
+            );
         }
     }
 }

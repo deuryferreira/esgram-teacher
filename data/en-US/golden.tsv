@@ -1,0 +1,50 @@
+# Formato: palabra escrita <TAB> resultado. `=` ya es válida (no se toca); `-` desconocida; `~` ambigua; otra cosa = corrección esperada.
+
+# Contracciones sin apóstrofo
+dont	don't
+doesnt	doesn't
+didnt	didn't
+isnt	isn't
+arent	aren't
+wasnt	wasn't
+couldnt	couldn't
+shouldnt	shouldn't
+cant	can't
+wont	won't
+im	I'm
+ive	I've
+youre	you're
+theyre	they're
+thats	that's
+whats	what's
+hes	he's
+shes	she's
+Dont	Don't
+Im	I'm
+
+# Ya correctas: no se tocan
+don't	=
+don’t	=
+can't	=
+I'm	=
+it's	=
+I	=
+the	=
+hello	=
+people	=
+
+# Palabras válidas que también son contracción: nunca se autocorrigen
+its	=
+well	=
+were	=
+ill	=
+id	=
+hell	=
+lets	=
+
+# Mayúsculas
+i	I
+monday	Monday
+
+# Desconocidas
+asdfgh	-

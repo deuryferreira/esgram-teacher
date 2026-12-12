@@ -2,7 +2,7 @@
 
 Corrector ortográfico de escritorio para Windows que funciona en cualquier aplicación: añade las tildes que faltan mientras escribes, abre y cierra `¿?` y `¡!`, y aprende de tu uso. **Sin IA y sin salir de tu equipo**: no usa red ni envía nada.
 
-- Idioma: español de Latinoamérica (el inglés llega en una fase posterior).
+- Idiomas: español de Latinoamérica e inglés de EE. UU. (se elige en Configuración → General y se aplica al guardar; cada idioma aprende por separado; también puedes fijar un idioma por programa, activar la detección por oración en Configuración → Aplicaciones, o cambiarlo a mano desde el icono de la bandeja). En inglés corrige contracciones sin apóstrofo (`dont` → `don't`, `im` → `I'm`) y `i` → `I`; `¿¡` y los errores de tecleo son solo del español.
 - Atajos para corregir/ciclar, deshacer y activar/desactivar.
 - Lista de aplicaciones excluidas (terminales, escritorio remoto y gestores de contraseñas ya vienen excluidos; los campos de contraseña se ignoran siempre).
 - Aprende de tus correcciones: si deshaces una, deja de aplicarla; respeta tus palabras propias y tus nombres.
@@ -40,7 +40,7 @@ Configuración de Windows → Aplicaciones → ESGRAM → Desinstalar. El instal
 ## Documentación
 
 - [Roadmap por slices](docs/ROADMAP.md) · [Arquitectura](docs/ARQUITECTURA.md) · [Cómo trabajamos](docs/PAIR-PROGRAMMING.md)
-- [Lista de comprobación de la v1.0](docs/CHECKLIST-v1.md) · [Cambios](CHANGELOG.md) · [Licencias de datos](data/es-419/LICENSES.md)
+- [Lista de comprobación de la v1.0](docs/CHECKLIST-v1.md) · [Cambios](CHANGELOG.md) · [Licencias de datos](data/es-419/LICENSES.md) · [en-US](data/en-US/LICENSES.md)
 
 ## Desarrollo
 

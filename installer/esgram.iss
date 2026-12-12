@@ -36,6 +36,7 @@ Name: "spanish"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [Components]
 Name: "main"; Description: "ESGRAM"; Types: full compact custom; Flags: fixed
+Name: "english"; Description: "Diccionario de inglés (en-US)"; Types: full
 Name: "cli"; Description: "Herramienta de línea de comandos (esgram-cli)"; Types: full
 
 [Files]
@@ -44,6 +45,9 @@ Source: "{#Root}\target\release\esgram-settings.exe"; DestDir: "{app}"; Componen
 Source: "{#Root}\data\build\es-419.esgdict"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#Root}\LICENSE"; DestDir: "{app}"; Components: main; Flags: ignoreversion
 Source: "{#Root}\data\es-419\LICENSES.md"; DestDir: "{app}"; Components: main; Flags: ignoreversion
+Source: "{#Root}\data\build\en-US.esgdict"; DestDir: "{app}"; Components: english; Flags: ignoreversion
+Source: "{#Root}\data\en-US\LICENSES.md"; DestDir: "{app}"; DestName: "LICENSES-en-US.md"; Components: english; Flags: ignoreversion
+Source: "{#Root}\data\build\en-US\LICENSE-scowl.txt"; DestDir: "{app}"; Components: english; Flags: ignoreversion
 Source: "{#Root}\target\release\esgram-cli.exe"; DestDir: "{app}"; Components: cli; Flags: ignoreversion
 
 [Tasks]

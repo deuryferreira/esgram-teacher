@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowThreadProcessId,
 };
 
-use super::hook::{EXCLUDED, GEN, REASON, RUNNING, exclusion_list};
+use super::hook::{EXCLUDED, FG_APP, GEN, REASON, RUNNING, exclusion_list};
 use crate::exclusions::{Probe, excluded};
 
 const ES_PASSWORD: isize = 0x20;
@@ -95,12 +95,12 @@ impl Uia {
     }
 }
 
-/// Evalúa el primer plano y devuelve (excluido, motivo).
-fn evaluate(uia: Option<&Uia>) -> (bool, String) {
+/// Evalúa el primer plano y devuelve (excluido, motivo, nombre normalizado del programa).
+fn evaluate(uia: Option<&Uia>) -> (bool, String, Option<String>) {
     // SAFETY: llamadas sin punteros de entrada.
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_null() {
-        return (true, "sin ventana en primer plano".into());
+        return (true, "sin ventana en primer plano".into(), None);
     }
     let mut pid = 0u32;
     // SAFETY: `pid` es un puntero local válido.
@@ -113,6 +113,7 @@ fn evaluate(uia: Option<&Uia>) -> (bool, String) {
     };
     let classic = classic_password(fg);
     let name = exe.as_deref().and_then(crate::exclusions::normalize);
+    let app = name.clone();
     let is_excluded = excluded(exe.as_deref(), &list, probe, classic);
     let reason = if !is_excluded {
         String::new()
@@ -125,7 +126,7 @@ fn evaluate(uia: Option<&Uia>) -> (bool, String) {
     } else {
         "no se pudo comprobar el campo".into()
     };
-    (is_excluded, reason)
+    (is_excluded, reason, app)
 }
 
 pub(crate) fn run_worker() {
@@ -143,12 +144,16 @@ pub(crate) fn run_worker() {
             std::thread::park();
             continue;
         }
-        let (is_excluded, reason) = evaluate(uia.as_ref());
+        let (is_excluded, reason, app) = evaluate(uia.as_ref());
         done = gen_now;
         // Solo se publica si nada cambió mientras se calculaba.
         if GEN.load(Ordering::SeqCst) == gen_now {
             if let Ok(mut r) = REASON.lock() {
                 *r = reason;
+            }
+            // El programa va antes que `EXCLUDED = false` (ver `FG_APP`).
+            if let Ok(mut fg) = FG_APP.lock() {
+                *fg = (fg.0 + 1, app);
             }
             EXCLUDED.store(is_excluded, Ordering::SeqCst);
         }
