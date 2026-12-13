@@ -135,7 +135,7 @@ fn dump_frames(dir: &str, from: &str, to: &str) {
         let tl = Timeline::new(0.0, kind == FxKind::Undo, false);
         let Some(fr) = tl.sample(t) else { continue };
         let canvas = sp.frame_canvas(fr.underline);
-        let bgra = canvas.to_bgra(sp.anchor, fr.scale, fr.dy * 1.5, fr.opacity);
+        let bgra = canvas.to_bgra(sp.anchor, 1.0, fr.dy * 1.5, fr.opacity);
         let name = format!(
             "{dir}/{}_{}_{}",
             if light { "claro" } else { "oscuro" },

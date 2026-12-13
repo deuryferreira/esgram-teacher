@@ -154,6 +154,28 @@ Plan (Opus): varios idiomas cargados a la vez; idioma por app; detección por or
 - ✅ **S18c · Detección por oración (opt-in, `[languages] detect = false`):** `engine/src/detect.rs` puro con listas de palabras funcionales exclusivas de cada idioma (las ambiguas como `a`, `me`, `no`, `he`, `do` no puntúan; un test garantiza que las listas no se solapan), cambio si la evidencia del otro idioma es ≥ 2 y supera en ≥ 2 a la actual, `¿¡` decide es, la evidencia se olvida al acabar la oración pero el idioma decidido es pegajoso. La palabra que dispara el cambio se corrige con el idioma anterior; el cambio no borra lo escrito y la señal pendiente conserva su idioma. Veto: con evidencia del otro idioma y ninguna del actual no se abre `¿`, ni typos ni contexto aprendido (`the?` no recibe `¿`). Solo actúa con los dos diccionarios cargados. Baterías reales de es y en pasan idénticas con detección activa, y «how are you?» en modo es no recibe `¿`. Interruptor en Configuración → Aplicaciones.
 - ✅ **S18d · Visibilidad y cambio manual:** `Notice::Language` → el tooltip de la bandeja añade «· English (US)» cuando el idioma activo es inglés, y el menú tiene «Cambiar a English (US)» / «Cambiar a español» (`Control::ToggleLanguage`). El cambio manual aguanta el foco que roba el propio menú (las ventanas de ESGRAM no reinician el idioma) y acaba al cambiar de programa (`LanguageSync`, con tests). Sin probar en vivo.
 
+## Fase 5b — Corrección más inteligente, píldora que pregunta y animación ligera
+
+Plan de Opus (S21). Línea base medida: typos acierta 99,43 % pero cubre 60,7 %; `[typos] mode` viene en `off`; la animación repinta cada vblank ~1 s (más de la mitad de los fotogramas son idénticos). Hallazgo previo: el evaluador no mide las clases Substitute/Extra, ni errores con tilde, y casi no mide falsos positivos → **S21a va primero**.
+
+| # | Rebanada | Aceptación | Riesgo |
+|---|---|---|---|
+| ✅ S21a | Evaluador v2 (matriz clase × longitud, mezcla realista, errores con tilde, negativos `typos_neg.txt`) | Hecho. Línea base: global 99,39 % / 59,5 % de cobertura; por clase ≥97,9 % (suelo 97,5 % hasta S21d); **origen con tilde: solo 4,8 % de cobertura**; omisiones de 5–6 letras: 24 fallos y ningún acierto (se «corrigen» como otra clase); 224 negativos, 2 tocados (`firmware`, `chamos`, ya en `typos_no_tocar.txt`) | — |
+| ✅ S21b | Animación: traza (`ESGRAM_FX_TRACE=1` → `%TEMP%\esgram-fx-trace.log`), pausa sin fotogramas en la permanencia, alfa constante y posición de la ventana (el bitmap solo se rehace al crecer el subrayado), sin escala, ~30 fps, 780 ms | Medido con `esgram-fx-demo` en release: 10–12 fotogramas pintados (antes ≈62 a 60 Hz), 0 en la permanencia, p95 ≈0,7 ms (no llega a la meta de 0,3 ms: pesan los fotogramas del subrayado). CPU por efecto no medible aún (contador de 15 ms). Sin verificar a ojo ni con DPI mixto | Bajo-medio |
+| ⬜ S21c | `[effects] motion = full/light/static` y `fps`; remoto o batería → static; cachés de fuente/tema/un solo `build` | Tests de config; en RDP queda static | Bajo |
+| ⬜ S21d | Puntuación de canal ruidoso por clase de error, tildes tecleadas (solo sugerir/preguntar), mayúscula al inicio de oración | Cobertura +8 puntos con precisión ≥99,5 % por clase; baterías y golden intactos | Medio (sobreajuste: calibrar y probar con semillas distintas) |
+| ⬜ S21e | Errores ortográficos del español (`Class::Spelling`: b/v, c/s/z, g/j, h, ll/y, rr…) | Precisión ≥99 % en la clase fonética; negativos sin cambio | Medio (empates → van a preguntar) |
+| ⬜ S21f | Typos aprendidos (3 elecciones en 2 días → auto) y umbral adaptativo por tasa de deshacer | Tests de `derive`; un deshacer lo anula | Bajo |
+| ⬜ S21g | `typos.tsv` ampliado (3 letras y pegadas: «a veces», «por favor»…) con generador y revisión humana | ≥60 entradas revisadas; «nose» solo pregunta | Bajo |
+| ⬜ S21h | Default `mode = "suggest"` y modo `"ask"` en el parser | Quien tenga `off` explícito no cambia | Muy bajo |
+| ⬜ S21i | Preguntas en el motor (puro): `ConfirmFix`, `LearnWord`, `ConfirmException`; Sí = Ctrl+Shift+Espacio, No = Ctrl+Shift+Retroceso; caduca con cualquier tecla; `user_words` en learn.db | Baterías sí/no/ignorar; migración de `user_version` probada | Medio (undo y `unconfirmed`) |
+| ⬜ S21j | Píldora que pregunta (`FxKind::Ask`, `FxMsg::Close`), con anti-fatiga: no con tecleo rápido, cooldown 20 s, máx. 12/h, retroceso tras ignoradas | Prueba en vivo: sin robo de foco, watchdog sin disparos | Medio |
+| ⬜ S21k | Clic opcional (`[ask] click`, default off): ventana interactiva sin activar; exceptuar sus clics del hook de ratón | `GetForegroundWindow` igual antes y después | Alto (compatibilidad) |
+| ⬜ S21l | Typos en en-US (`TypoData` por idioma, teclado US) | Evaluador en-US ≥99 % | Medio |
+| ⬜ S21m | Distancia 2 compuesta solo para sugerir y preguntar | ≤2 ms por palabra | Medio |
+
+Decisiones: no usar Tab/Esc sueltos para responder (los atajos sin modificador están prohibidos a propósito); partición de palabras pegadas y errores entre palabras reales («a ver»/«haber») nunca en auto; para toda rebanada de typos, golden y baterías idénticas y tabla del evaluador v2 en el CHANGELOG.
+
 ## Fase 6 — Conector de IA (por lotes)
 
 ### ⬜ S19 · Paquetes de diccionario

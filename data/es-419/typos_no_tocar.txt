@@ -158,3 +158,6 @@ word
 yaml
 youtube
 zoom
+# Hallados por el evaluador v2 (S21a): palabras válidas que se «corregían»
+firmware
+chamos

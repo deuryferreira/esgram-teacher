@@ -6,8 +6,6 @@ pub struct Frame {
     pub opacity: f32,
     /// Desplazamiento vertical en px a 96 DPI (positivo = hacia abajo).
     pub dy: f32,
-    /// Escala alrededor del centro de la píldora.
-    pub scale: f32,
     /// Progreso del subrayado, de 0 a 1.
     pub underline: f32,
 }
@@ -30,36 +28,29 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     }
 }
 
-/// Rebote suave al final (`c1` ≈ 1,2: sobrepasa muy poco).
-pub fn ease_out_back(t: f32, c1: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    let c3 = c1 + 1.0;
-    1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
-}
-
 /// Normaliza `t` dentro de `[from, to]` a 0..1.
 fn span(t: f32, from: f32, to: f32) -> f32 {
     ((t - from) / (to - from)).clamp(0.0, 1.0)
 }
 
 // Tiempos en ms.
-const OPACITY_IN: f32 = 120.0;
-const SLIDE_IN: f32 = 160.0;
-const SCALE_IN: f32 = 180.0;
-const UNDERLINE: (f32, f32) = (90.0, 310.0);
-const EXIT_START: f32 = 860.0;
-const EXIT_END: f32 = 1040.0;
+// Sin escala (S21b): el zoom obligaba a remuestrear todos los píxeles en cada fotograma; ahora
+// solo cambian opacidad (alfa constante), posición (de la ventana) y el subrayado.
+const OPACITY_IN: f32 = 100.0;
+const SLIDE_IN: f32 = 130.0;
+const UNDERLINE: (f32, f32) = (70.0, 260.0);
+const EXIT_START: f32 = 640.0;
+const EXIT_END: f32 = 780.0;
 const SLIDE_PX: f32 = 6.0;
 const EXIT_SLIDE_PX: f32 = 4.0;
-const SCALE_FROM: f32 = 0.92;
 /// Al seguir escribiendo: la píldora se ve al menos esto y sale en `DISMISS_EXIT` ms.
 const DISMISS_MIN_VISIBLE: f32 = 380.0;
 const DISMISS_EXIT: f32 = 140.0;
 
 // Movimiento reducido: solo un fundido corto.
 const REDUCED_IN: f32 = 80.0;
-const REDUCED_EXIT_START: f32 = 980.0;
-const REDUCED_EXIT_END: f32 = 1100.0;
+const REDUCED_EXIT_START: f32 = 760.0;
+const REDUCED_EXIT_END: f32 = 870.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Timeline {
@@ -150,6 +141,18 @@ impl Timeline {
         }
     }
 
+    /// Milisegundos que faltan para que el fotograma vuelva a cambiar, si ahora está en la
+    /// permanencia (todo quieto: no hace falta repintar); `None` mientras entra o sale.
+    pub fn hold_remaining(&self, now_ms: f32) -> Option<f32> {
+        let t = self.local(now_ms);
+        let hold_from = if self.reduced {
+            REDUCED_IN
+        } else {
+            UNDERLINE.1
+        };
+        (t >= hold_from && t < self.exit_start()).then(|| self.exit_start() - t)
+    }
+
     /// Duración total (ms) desde `start`.
     pub fn duration(&self) -> f32 {
         let end = self.exit_end();
@@ -176,7 +179,6 @@ impl Timeline {
             return Some(Frame {
                 opacity: fade_in.min(fade_out),
                 dy: 0.0,
-                scale: 1.0,
                 underline: if self.undo { 0.0 } else { 1.0 },
             });
         }
@@ -184,12 +186,10 @@ impl Timeline {
         let opacity_out = 1.0 - ease_in_cubic(span(t, ex0, end));
         let enter_dy = (1.0 - ease_out_cubic(span(t, 0.0, SLIDE_IN))) * SLIDE_PX * dir;
         let exit_dy = -ease_in_cubic(span(t, ex0, end)) * EXIT_SLIDE_PX * dir;
-        let scale = SCALE_FROM + (1.0 - SCALE_FROM) * ease_out_back(span(t, 0.0, SCALE_IN), 1.2);
         let u = ease_in_out_cubic(span(t, UNDERLINE.0, UNDERLINE.1));
         Some(Frame {
             opacity: opacity_in.min(opacity_out),
             dy: enter_dy + exit_dy,
-            scale,
             underline: if self.undo { 1.0 - u } else { u },
         })
     }
@@ -211,12 +211,6 @@ mod tests {
                 prev = v;
             }
         }
-        assert_eq!(ease_out_back(0.0, 1.2), 0.0);
-        assert!((ease_out_back(1.0, 1.2) - 1.0).abs() < 1e-6);
-        let peak = (0..=100)
-            .map(|i| ease_out_back(i as f32 / 100.0, 1.2))
-            .fold(0.0, f32::max);
-        assert!(peak <= 1.1, "el rebote es leve ({peak})");
     }
 
     #[test]
@@ -225,16 +219,15 @@ mod tests {
         let f0 = tl.sample(0.0).unwrap();
         assert_eq!(f0.opacity, 0.0);
         assert!((f0.dy - SLIDE_PX).abs() < 1e-4);
-        assert!((f0.scale - SCALE_FROM).abs() < 1e-4);
         assert_eq!(f0.underline, 0.0);
-        let f160 = tl.sample(160.0).unwrap();
-        assert!((f160.opacity - 1.0).abs() < 1e-4 && f160.dy.abs() < 1e-4);
+        let f130 = tl.sample(130.0).unwrap();
+        assert!((f130.opacity - 1.0).abs() < 1e-4 && f130.dy.abs() < 1e-4);
         let hold = tl.sample(500.0).unwrap();
         assert!((hold.opacity - 1.0).abs() < 1e-4);
         assert!((hold.underline - 1.0).abs() < 1e-4);
-        let out = tl.sample(1020.0).unwrap();
+        let out = tl.sample(770.0).unwrap();
         assert!(out.opacity < 0.5 && out.dy < 0.0);
-        assert!(tl.sample(1040.0).is_none() && tl.sample(1100.0).is_none());
+        assert!(tl.sample(780.0).is_none() && tl.sample(900.0).is_none());
     }
 
     #[test]
@@ -248,13 +241,28 @@ mod tests {
     #[test]
     fn movimiento_reducido_solo_funde() {
         let tl = Timeline::new(0.0, false, true);
-        for t in [0.0, 40.0, 80.0, 500.0, 1050.0] {
+        for t in [0.0, 40.0, 80.0, 500.0, 850.0] {
             let f = tl.sample(t).unwrap();
-            assert_eq!((f.dy, f.scale), (0.0, 1.0), "t={t}");
+            assert_eq!(f.dy, 0.0, "t={t}");
         }
         assert_eq!(tl.sample(0.0).unwrap().opacity, 0.0);
         assert!((tl.sample(500.0).unwrap().opacity - 1.0).abs() < 1e-6);
-        assert!(tl.sample(1100.0).is_none());
+        assert!(tl.sample(900.0).is_none());
+    }
+
+    #[test]
+    fn en_la_permanencia_no_hay_nada_que_repintar() {
+        let tl = Timeline::new(0.0, false, false);
+        assert_eq!(tl.hold_remaining(100.0), None, "entrando");
+        assert_eq!(tl.hold_remaining(250.0), None, "subrayando");
+        let left = tl.hold_remaining(300.0).unwrap();
+        assert!((left - 340.0).abs() < 1e-3);
+        assert_eq!(tl.hold_remaining(700.0), None, "saliendo");
+        // En la permanencia todos los fotogramas son iguales.
+        let (a, b) = (tl.sample(300.0).unwrap(), tl.sample(600.0).unwrap());
+        assert_eq!(a, b);
+        let reduced = Timeline::new(0.0, false, true);
+        assert!(reduced.hold_remaining(200.0).is_some());
     }
 
     #[test]
@@ -269,8 +277,8 @@ mod tests {
     #[test]
     fn retarget_durante_la_salida_empieza_de_cero() {
         let tl = Timeline::new(0.0, false, false);
-        let next = tl.retarget(1000.0, true);
-        assert_eq!(next.sample(1000.0).unwrap().opacity, 0.0);
+        let next = tl.retarget(700.0, true);
+        assert_eq!(next.sample(700.0).unwrap().opacity, 0.0);
     }
 
     #[test]
@@ -289,10 +297,10 @@ mod tests {
     #[test]
     fn dismiss_tardio_o_repetido_no_cambia_nada() {
         let tl = Timeline::new(0.0, false, false);
-        assert_eq!(tl.dismiss(900.0), tl); // ya está saliendo
+        assert_eq!(tl.dismiss(700.0), tl); // ya está saliendo
         let d = tl.dismiss(100.0);
         assert_eq!(d.dismiss(200.0), d);
-        let late = tl.dismiss(700.0); // saldría a los 700+140 < 860: sí adelanta
+        let late = tl.dismiss(400.0); // saldría a los 400+140 < 640: sí adelanta
         assert!(late.duration() < tl.duration());
     }
 
@@ -300,7 +308,7 @@ mod tests {
     fn dismiss_con_movimiento_reducido_sigue_siendo_fundido() {
         let tl = Timeline::new(0.0, false, true).dismiss(50.0);
         let f = tl.sample(450.0).unwrap();
-        assert_eq!((f.dy, f.scale), (0.0, 1.0));
+        assert_eq!(f.dy, 0.0);
         assert!(tl.sample(540.0).is_none());
     }
 

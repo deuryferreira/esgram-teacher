@@ -10,7 +10,6 @@ use esgram_platform_win::config::EffectsCfg;
 use esgram_platform_win::effect::{Effect, FxKind, clock_ms, last_typed_ms};
 use esgram_platform_win::{is_excluded, locate_caret};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
@@ -22,9 +21,10 @@ use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_QUIT, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GetMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::FxMsg;
@@ -40,6 +40,11 @@ pub(super) static IGNORE_EXCLUSION: std::sync::atomic::AtomicBool =
 /// Espera tras `SendInput` antes de leer la posición del cursor (el cursor aún no se movió).
 const CARET_SETTLE: Duration = Duration::from_millis(30);
 const CARET_TIMEOUT: Duration = Duration::from_millis(80);
+/// Cadencia de la animación (~30 fps). Las muestras dependen del reloj, no del número de
+/// fotograma, así que perder alguno no atrasa el efecto.
+const FRAME_MS: u32 = 33;
+/// Cada cuánto, en la permanencia, se mira si el usuario siguió escribiendo (sin pintar nada).
+const HOLD_POLL_MS: f32 = 40.0;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -89,13 +94,18 @@ impl Surface {
         }
     }
 
-    fn present(&self, hwnd: HWND, pos: (i32, i32), bgra: &[u8]) {
+    /// Copia el fotograma (BGRA premultiplicado) al DIB.
+    fn bake(&self, bgra: &[u8]) {
         debug_assert_eq!(bgra.len(), (self.w * self.h * 4) as usize);
-        // SAFETY: `bits` apunta a `w * h * 4` bytes vivos mientras exista la superficie; las
-        // estructuras de ULW son locales.
+        // SAFETY: `bits` apunta a `w * h * 4` bytes vivos mientras exista la superficie.
+        unsafe { std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.bits, bgra.len()) };
+    }
+
+    /// Muestra la ventana en `pos` con el alfa constante `alpha`. Con `upload` también vuelve a
+    /// subir el bitmap; sin él solo se mueve o se atenúa (no se toca ningún píxel).
+    fn show(&self, hwnd: HWND, pos: (i32, i32), alpha: u8, upload: bool) {
+        // SAFETY: las estructuras de ULW son locales y el DC es el de esta superficie.
         unsafe {
-            std::ptr::copy_nonoverlapping(bgra.as_ptr(), self.bits, bgra.len());
-            let screen = GetDC(null_mut());
             let dst = POINT { x: pos.0, y: pos.1 };
             let size = SIZE {
                 cx: self.w,
@@ -105,13 +115,28 @@ impl Surface {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
-            UpdateLayeredWindow(
-                hwnd, screen, &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA,
-            );
-            ReleaseDC(null_mut(), screen);
+            if upload {
+                let screen = GetDC(null_mut());
+                UpdateLayeredWindow(
+                    hwnd, screen, &dst, &size, self.dc, &src, 0, &blend, ULW_ALPHA,
+                );
+                ReleaseDC(null_mut(), screen);
+            } else {
+                UpdateLayeredWindow(
+                    hwnd,
+                    null_mut(),
+                    &dst,
+                    null(),
+                    null_mut(),
+                    null(),
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                );
+            }
         }
     }
 }
@@ -140,6 +165,69 @@ struct Active {
     born_ms: u64,
     dismissed: bool,
     scale: f32,
+    /// Subrayado (en 1/32) que contiene el bitmap del DIB; `None` = aún sin pintar.
+    baked: Option<u8>,
+    /// Última posición vertical y alfa mostrados.
+    shown: Option<(i32, u8)>,
+    trace: Option<Trace>,
+}
+
+/// Medidas de un efecto (solo con `ESGRAM_FX_TRACE=1`): al terminar se añade una línea a
+/// `%TEMP%\esgram-fx-trace.log`.
+struct Trace {
+    prepare_ms: f32,
+    paint_us: Vec<u32>,
+    skipped: u32,
+    cpu_start: u64,
+}
+
+impl Trace {
+    fn start(prepare_ms: f32) -> Option<Self> {
+        std::env::var_os("ESGRAM_FX_TRACE").map(|_| Self {
+            prepare_ms,
+            paint_us: Vec::new(),
+            skipped: 0,
+            cpu_start: thread_cpu_us(),
+        })
+    }
+
+    fn finish(mut self, total_ms: f32) {
+        use std::io::Write;
+        self.paint_us.sort_unstable();
+        let n = self.paint_us.len();
+        let p95 = self
+            .paint_us
+            .get((n * 95 / 100).min(n.saturating_sub(1)))
+            .copied()
+            .unwrap_or(0);
+        let cpu_ms = thread_cpu_us().saturating_sub(self.cpu_start) as f32 / 1000.0;
+        let line = format!(
+            "efecto {total_ms:.0} ms · preparar {:.1} ms · pintados {n} · omitidos {} · p95 {p95} µs · CPU del hilo {cpu_ms:.1} ms\n",
+            self.prepare_ms, self.skipped
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("esgram-fx-trace.log"))
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// Microsegundos de CPU (kernel + usuario) que lleva el hilo actual.
+fn thread_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let z = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: punteros a variables locales; el seudo-manejador del hilo actual siempre es válido.
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) };
+    let t = |f: FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) / 10;
+    t(k) + t(u)
 }
 
 impl Active {
@@ -224,6 +312,7 @@ fn prepare(
         (None, Some(p)) => p.scale,
         (None, None) => 1.0,
     };
+    let t0 = Instant::now();
     let sprite = build(effect, &pal, scale, count);
     let surface = Surface::new(sprite.canvas.w as i32, sprite.canvas.h as i32)?;
     let reduced = theme::motion_reduced();
@@ -244,6 +333,9 @@ fn prepare(
         born_ms: clock_ms(),
         dismissed: false,
         scale,
+        baked: None,
+        shown: None,
+        trace: Trace::start(t0.elapsed().as_secs_f32() * 1000.0),
     })
 }
 
@@ -261,16 +353,47 @@ fn place_for(
     place(caret, sprite.pill, sprite.margin, gap, work)
 }
 
-fn paint(hwnd: HWND, a: &Active) -> bool {
+/// Resultado de un paso de la animación.
+enum Step {
+    /// El efecto terminó.
+    Done,
+    /// Se actualizó la ventana.
+    Painted,
+    /// Nada cambió desde el último fotograma: no se tocó la ventana.
+    Idle,
+}
+
+/// Un paso: el bitmap solo se rehace cuando cambia el subrayado; la opacidad va en el alfa
+/// constante y el desplazamiento en la posición de la ventana. Si nada cambió, no hace nada.
+fn paint(hwnd: HWND, a: &mut Active) -> Step {
+    let t0 = Instant::now();
     let t = a.now_ms();
     let Some(f) = a.timeline.sample(t) else {
-        return false;
+        return Step::Done;
     };
-    let canvas = a.sprite.frame_canvas(f.underline);
-    let scale_dpi = a.sprite.margin as f32 / 28.0;
-    let bgra = canvas.to_bgra(a.sprite.anchor, f.scale, f.dy * scale_dpi, f.opacity);
-    a.surface.present(hwnd, a.pos, &bgra);
-    true
+    let u = (f.underline * 32.0).round() as u8;
+    let upload = a.baked != Some(u);
+    if upload {
+        let canvas = a.sprite.frame_canvas(f32::from(u) / 32.0);
+        a.surface
+            .bake(&canvas.to_bgra(a.sprite.anchor, 1.0, 0.0, 1.0));
+        a.baked = Some(u);
+    }
+    let dpi = a.sprite.margin as f32 / 28.0;
+    let y = a.pos.1 + (f.dy * dpi).round() as i32;
+    let alpha = (f.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if !upload && a.shown == Some((y, alpha)) {
+        if let Some(tr) = a.trace.as_mut() {
+            tr.skipped += 1;
+        }
+        return Step::Idle;
+    }
+    a.surface.show(hwnd, (a.pos.0, y), alpha, upload);
+    a.shown = Some((y, alpha));
+    if let Some(tr) = a.trace.as_mut() {
+        tr.paint_us.push(t0.elapsed().as_micros() as u32);
+    }
+    Step::Painted
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
@@ -379,14 +502,26 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
             a.timeline = a.timeline.dismiss(a.now_ms());
             a.dismissed = true;
         }
-        if let Some(a) = active.as_ref() {
-            if !paint(hwnd, a) {
-                active = None;
-            } else {
-                // Ritmo del vblank; si el DWM no responde (escritorio remoto), ~60 fps.
-                // SAFETY: llamada sin argumentos.
-                if unsafe { DwmFlush() } < 0 {
-                    std::thread::sleep(Duration::from_millis(16));
+        if let Some(a) = active.as_mut() {
+            match paint(hwnd, a) {
+                Step::Done => {
+                    if let Some(tr) = a.trace.take() {
+                        tr.finish(a.now_ms());
+                    }
+                    active = None;
+                }
+                step => {
+                    // Mientras el efecto se mueve, ~30 fps; en la permanencia no se pinta y solo
+                    // se duerme hasta la salida (o un sondeo corto por si sigues escribiendo).
+                    // Un mensaje nuevo (otro efecto) despierta la espera.
+                    let wait = match (step, a.timeline.hold_remaining(a.now_ms())) {
+                        (Step::Idle, Some(left)) => left.clamp(5.0, HOLD_POLL_MS) as u32,
+                        _ => FRAME_MS,
+                    };
+                    // SAFETY: sin manejadores que esperar; solo duerme hasta un mensaje o el plazo.
+                    unsafe {
+                        MsgWaitForMultipleObjects(0, null(), 0, wait, QS_ALLINPUT);
+                    }
                 }
             }
         }

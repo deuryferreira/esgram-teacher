@@ -83,6 +83,7 @@ pub(crate) fn send_inputs(descs: &[InputDesc]) -> Result<(), u32> {
     }
     // Deja que la app termine de procesar la última tecla real antes de la ráfaga: el Bloc de
     // notas, con la cola atrasada, resolvía los paquetes Unicode con el carácter de esa tecla.
+    super::hook::touch();
     std::thread::sleep(Duration::from_millis(u64::from(pace) * 3));
     let mut start = 0;
     for (i, d) in descs.iter().enumerate() {
@@ -93,6 +94,7 @@ pub(crate) fn send_inputs(descs: &[InputDesc]) -> Result<(), u32> {
         if is_up || i + 1 == descs.len() {
             send_batch(&descs[start..=i])?;
             start = i + 1;
+            super::hook::touch();
             if start < descs.len() {
                 std::thread::sleep(Duration::from_millis(u64::from(pace)));
             }

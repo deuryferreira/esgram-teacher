@@ -2,6 +2,11 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+### Cambiado (después de 1.0.0)
+- La animación de la píldora es más ligera: sin zoom, ~780 ms, ~30 fps, y no se redibuja mientras está quieta (10–12 fotogramas por efecto en vez de ~60). `ESGRAM_FX_TRACE=1` registra sus medidas en `%TEMP%\esgram-fx-trace.log`.
+- Arreglo: ESGRAM ya no se pausa solo («El sistema tardó en responder») al teclear rápido mientras escribe una corrección larga; la inyección marca latido al watchdog.
+- Evaluador de typos v2 (por clase de error y longitud, palabras con tilde y 224 palabras válidas que no deben tocarse); `firmware` y `chamos` dejan de «corregirse».
+
 ## [1.0.0] — pendiente de publicar
 
 Primera versión completa, en español (es-419) y con perfil de inglés (en-US).

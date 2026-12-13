@@ -128,6 +128,12 @@ pub(crate) fn settle() {
     LAST_PROGRESS_MS.store(now_ms(), Ordering::SeqCst);
 }
 
+/// Latido del consumidor: está vivo aunque aún no haya terminado la tecla (p. ej. inyectando una
+/// corrección larga con pausas). Sin esto, escribir mientras se inyecta disparaba el watchdog.
+pub(crate) fn touch() {
+    LAST_PROGRESS_MS.store(now_ms(), Ordering::SeqCst);
+}
+
 /// Pide al consumidor que despierte (`next_item` devuelve un ítem vacío).
 pub(crate) fn wake() {
     let _ = send(RawEvent::Wake);
