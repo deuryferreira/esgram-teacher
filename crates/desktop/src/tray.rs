@@ -27,11 +27,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
     HICON, ICONINFO, IDYES, KillTimer, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow, SetTimer,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY,
-    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_SHOWNORMAL, SetForegroundWindow,
+    SetTimer, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::autostart;
@@ -198,6 +198,13 @@ fn balloon(hwnd: HWND, title: &str, text: &str, warning: bool) {
 }
 
 fn current_state(app: &App) -> (IconState, String) {
+    let (state, tip) = current_state_text(app);
+    // La versión va en el tooltip: «ESGRAM 1.1.0: activo».
+    let tip = tip.replacen("ESGRAM:", &format!("ESGRAM {}:", esgram_engine::VERSION), 1);
+    (state, tip)
+}
+
+fn current_state_text(app: &App) -> (IconState, String) {
     if app.error_until.is_some_and(|t| t > Instant::now()) {
         return (IconState::Error, "ESGRAM: error en config.toml".into());
     }
@@ -311,6 +318,9 @@ fn show_menu(hwnd: HWND) {
         } else {
             MF_STRING
         };
+        let title = wide(&format!("ESGRAM v{}", esgram_engine::VERSION));
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, flags, ID_AUTO, auto.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, ID_LANGUAGE, language_label.as_ptr());

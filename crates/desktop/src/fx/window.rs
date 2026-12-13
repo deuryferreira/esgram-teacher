@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use esgram_platform_win::caret_pick::CaretCache;
-use esgram_platform_win::config::EffectsCfg;
+use esgram_platform_win::config::{EffectsCfg, FxMotion};
 use esgram_platform_win::effect::{Effect, FxKind, clock_ms, last_typed_ms};
 use esgram_platform_win::{is_excluded, locate_caret};
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
@@ -20,15 +20,16 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Shell::SHQueryUserNotificationState;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-    RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
-    WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, MSG, MsgWaitForMultipleObjects, PM_REMOVE,
+    PeekMessageW, QS_ALLINPUT, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_QUIT,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::FxMsg;
-use super::anim::Timeline;
+use super::anim::{Timeline, effective_motion, frame_ms};
 use super::caret::place;
 use super::sprite::{Sprite, build};
 use super::theme;
@@ -40,11 +41,10 @@ pub(super) static IGNORE_EXCLUSION: std::sync::atomic::AtomicBool =
 /// Espera tras `SendInput` antes de leer la posición del cursor (el cursor aún no se movió).
 const CARET_SETTLE: Duration = Duration::from_millis(30);
 const CARET_TIMEOUT: Duration = Duration::from_millis(80);
-/// Cadencia de la animación (~30 fps). Las muestras dependen del reloj, no del número de
-/// fotograma, así que perder alguno no atrasa el efecto.
-const FRAME_MS: u32 = 33;
 /// Cada cuánto, en la permanencia, se mira si el usuario siguió escribiendo (sin pintar nada).
 const HOLD_POLL_MS: f32 = 40.0;
+/// Cuánto espera una pregunta la respuesta (se va antes si el usuario sigue escribiendo).
+const ASK_HOLD_MS: f32 = 3500.0;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -152,6 +152,8 @@ impl Drop for Surface {
 }
 
 struct Active {
+    /// Es una pregunta (`FxKind::Ask`): con `clickable` recibe clics.
+    ask: bool,
     sprite: Sprite,
     surface: Surface,
     timeline: Timeline,
@@ -165,6 +167,9 @@ struct Active {
     born_ms: u64,
     dismissed: bool,
     scale: f32,
+    /// Milisegundos entre fotogramas. Las muestras dependen del reloj, no del número de
+    /// fotograma, así que perder alguno no atrasa el efecto.
+    frame_ms: u32,
     /// Subrayado (en 1/32) que contiene el bitmap del DIB; `None` = aún sin pintar.
     baked: Option<u8>,
     /// Última posición vertical y alfa mostrados.
@@ -265,6 +270,24 @@ fn user_busy() -> bool {
     hr >= 0 && matches!(state, 2..=4) // QUNS_BUSY, D3D a pantalla completa, presentación
 }
 
+/// ¿Sesión de escritorio remoto? (pintar capas translúcidas por RDP es caro).
+fn remote_session() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
+    const SM_REMOTESESSION: i32 = 0x1000;
+    // SAFETY: consulta sin punteros.
+    unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
+}
+
+/// ¿Ahorro de batería activado en Windows?
+fn battery_saver() -> bool {
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    // SAFETY: estructura local que la llamada rellena.
+    unsafe {
+        let mut st: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        GetSystemPowerStatus(&mut st) != 0 && st.SystemStatusFlag & 1 != 0
+    }
+}
+
 /// Prepara un efecto: lee preferencias, ancla al cursor y construye el sprite. `shows`: cuántos
 /// efectos llegaron juntos (cada uno cuenta como una corrección).
 fn prepare(
@@ -274,6 +297,8 @@ fn prepare(
     cache: &mut CaretCache,
     shows: u32,
 ) -> Option<Active> {
+    // Si el usuario sigue escribiendo mientras se prepara (la pregunta ya caducó), se despide.
+    let received_ms = clock_ms();
     let ignore = IGNORE_EXCLUSION.load(std::sync::atomic::Ordering::Relaxed);
     if (!ignore && is_excluded()) || user_busy() {
         return None;
@@ -292,8 +317,10 @@ fn prepare(
         effect.kind,
     );
     let count = reuse.map_or(0, |p| p.count) + shows.max(1);
-    let (pos, scale_for_sprite) = match reuse {
-        Some(p) => (p.pos, None),
+    let t0 = Instant::now();
+    // Un solo `build`: al colocar se mide el sprite y es el mismo que se pinta.
+    let (pos, scale, sprite) = match reuse {
+        Some(p) => (p.pos, p.scale, build(effect, &pal, p.scale, count)),
         None => {
             std::thread::sleep(CARET_SETTLE);
             let (caret, _source) = locate_caret(CARET_TIMEOUT, false, cache, clock_ms());
@@ -301,28 +328,28 @@ fn prepare(
                 x: caret[0],
                 y: caret[1],
             });
-            (
-                place_for(caret, work, scale, effect, &pal, count),
-                Some(scale),
-            )
+            let sprite = build(effect, &pal, scale, count);
+            let gap = (6.0 * scale).round() as i32;
+            let pos = place(caret, sprite.pill, sprite.margin, gap, work);
+            (pos, scale, sprite)
         }
     };
-    let scale = match (scale_for_sprite, reuse) {
-        (Some(s), _) => s,
-        (None, Some(p)) => p.scale,
-        (None, None) => 1.0,
-    };
-    let t0 = Instant::now();
-    let sprite = build(effect, &pal, scale, count);
     let surface = Surface::new(sprite.canvas.w as i32, sprite.canvas.h as i32)?;
-    let reduced = theme::motion_reduced();
+    let motion = effective_motion(cfg.motion, remote_session(), battery_saver());
+    let reduced = theme::motion_reduced() || motion == FxMotion::Static;
     let start = Instant::now();
     let timeline = match previous {
         // Un efecto sobre otro: se reutiliza la permanencia si el anterior ya se veía.
         Some(prev) => prev.timeline.retarget(prev.now_ms(), undo).rebased(0.0),
         None => Timeline::new(0.0, undo, reduced),
-    };
+    }
+    .with_hold(if effect.kind == FxKind::Ask {
+        ASK_HOLD_MS
+    } else {
+        0.0
+    });
     Some(Active {
+        ask: effect.kind == FxKind::Ask,
         sprite,
         surface,
         timeline,
@@ -330,27 +357,14 @@ fn prepare(
         start,
         fg,
         count,
-        born_ms: clock_ms(),
+        born_ms: received_ms,
         dismissed: false,
         scale,
+        frame_ms: frame_ms(motion, cfg.fps),
         baked: None,
         shown: None,
         trace: Trace::start(t0.elapsed().as_secs_f32() * 1000.0),
     })
-}
-
-/// Esquina de la ventana del efecto para un cursor y un monitor dados.
-fn place_for(
-    caret: [i32; 4],
-    work: [i32; 4],
-    scale: f32,
-    effect: &Effect,
-    pal: &theme::Palette,
-    count: u32,
-) -> (i32, i32) {
-    let sprite = build(effect, pal, scale, count);
-    let gap = (6.0 * scale).round() as i32;
-    place(caret, sprite.pill, sprite.margin, gap, work)
 }
 
 /// Resultado de un paso de la animación.
@@ -397,8 +411,34 @@ fn paint(hwnd: HWND, a: &mut Active) -> Step {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
+    // Solo recibe ratón mientras una pregunta es clicable (si no, es transparente al ratón).
+    match msg {
+        WM_MOUSEACTIVATE => return 3, // MA_NOACTIVATE: el foco no se mueve
+        WM_LBUTTONUP => {
+            esgram_platform_win::effect::post_answer(true);
+            return 0;
+        }
+        WM_RBUTTONUP => {
+            esgram_platform_win::effect::post_answer(false);
+            return 0;
+        }
+        _ => {}
+    }
     // SAFETY: delega en el procedimiento por defecto con los mismos argumentos.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+/// Hace la ventana transparente al ratón (lo normal) o clicable (una pregunta con `clickable`).
+fn set_click_through(hwnd: HWND, through: bool) {
+    // SAFETY: `hwnd` es nuestra ventana; solo cambia un bit del estilo extendido.
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_TRANSPARENT as isize;
+        let new = if through { style | bit } else { style & !bit };
+        if new != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+        }
+    }
 }
 
 fn create_window() -> Option<HWND> {
@@ -447,6 +487,7 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
 
     let mut active: Option<Active> = None;
     let mut visible = false;
+    let mut clickable = false;
     let mut cache = CaretCache::default();
     'main: loop {
         // SAFETY: bucle de mensajes estándar con una estructura local.
@@ -516,7 +557,7 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
                     // Un mensaje nuevo (otro efecto) despierta la espera.
                     let wait = match (step, a.timeline.hold_remaining(a.now_ms())) {
                         (Step::Idle, Some(left)) => left.clamp(5.0, HOLD_POLL_MS) as u32,
-                        _ => FRAME_MS,
+                        _ => a.frame_ms,
                     };
                     // SAFETY: sin manejadores que esperar; solo duerme hasta un mensaje o el plazo.
                     unsafe {
@@ -524,6 +565,14 @@ pub(super) fn thread_main(rx: Receiver<FxMsg>, mut cfg: EffectsCfg, ready: SyncS
                     }
                 }
             }
+        }
+        let want_click = cfg.clickable
+            && active
+                .as_ref()
+                .is_some_and(|a| a.ask && !a.dismissed && a.now_ms() < a.timeline.duration());
+        if want_click != clickable {
+            set_click_through(hwnd, !want_click);
+            clickable = want_click;
         }
         if active.is_none() && visible {
             // SAFETY: `hwnd` es nuestra ventana.

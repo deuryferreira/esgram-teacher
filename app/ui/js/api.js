@@ -13,5 +13,7 @@ export const forgetWord = (word) => invoke("forget_word", { word });
 export const clearLearned = () => invoke("clear_learned");
 export const readNames = () => invoke("read_names");
 export const saveNames = (text, stampSeen) => invoke("save_names", { text, stampSeen });
+export const importPack = (text, stampSeen) => invoke("import_pack", { text, stampSeen });
+export const exportPack = (name, description) => invoke("export_pack", { name, description });
 export const getStats = () => invoke("get_stats");
 export const engineRunning = () => invoke("engine_running");

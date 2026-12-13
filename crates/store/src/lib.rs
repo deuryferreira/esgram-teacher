@@ -7,7 +7,9 @@
 mod learned;
 mod writer;
 
-pub use learned::{BigramRow, CorrRow, Learned, Thresholds, UnkRow, derive};
+pub use learned::{
+    BigramRow, CorrRow, Learned, Thresholds, UnkRow, UserWordRow, derive, derive_with_words,
+};
 pub use writer::{Writer, WriterHandle, delete_files};
 
 use rusqlite::{Connection, params};
@@ -15,7 +17,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 /// Tope de filas por tabla; al pasarlo se borran las más antiguas hasta el 90 %.
 const MAX_ROWS: i64 = 20_000;
 /// Las palabras desconocidas vistas una sola vez y más viejas que esto se borran.
@@ -63,6 +65,12 @@ pub enum Record {
         typed: String,
         form: String,
         outcome: Outcome,
+    },
+    /// Respuesta a una pregunta de la píldora (S21i): `accepted` = «sí, aprende esta palabra»;
+    /// si no, «no preguntes más por ella».
+    UserWord {
+        word: String,
+        accepted: bool,
     },
 }
 
@@ -247,6 +255,16 @@ impl Store {
                     PRIMARY KEY(prev, typed, form)) WITHOUT ROWID;
                  CREATE INDEX bigrams_ts ON bigrams(last_ts);",
             )?;
+            tx.pragma_update(None, "user_version", 2)?;
+            tx.commit()?;
+        }
+        if self.user_version()? < 3 {
+            let tx = self.conn.transaction()?;
+            tx.execute_batch(
+                "CREATE TABLE user_words(
+                    word TEXT PRIMARY KEY, state INTEGER NOT NULL, last_ts INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -320,6 +338,18 @@ impl Store {
                            days = days + CASE WHEN last_ts != excluded.last_ts THEN 1 ELSE 0 END,
                            last_ts = excluded.last_ts",
                         params![prev, typed, form, c, r, day],
+                    )?;
+                    stored += 1;
+                }
+                Record::UserWord { word, accepted } => {
+                    let Some(word) = normalize(word, 3) else {
+                        continue;
+                    };
+                    tx.execute(
+                        "INSERT INTO user_words(word, state, last_ts) VALUES(?1, ?2, ?3)
+                         ON CONFLICT(word) DO UPDATE SET
+                           state = excluded.state, last_ts = excluded.last_ts",
+                        params![word, i64::from(*accepted), day],
                     )?;
                     stored += 1;
                 }
@@ -432,7 +462,16 @@ impl Store {
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(derive(&corr, &unk, &big, t))
+        let mut stmt = self.conn.prepare("SELECT word, state FROM user_words")?;
+        let words = stmt
+            .query_map([], |r| {
+                Ok(UserWordRow {
+                    word: r.get(0)?,
+                    accepted: r.get::<_, i64>(1)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(derive_with_words(&corr, &unk, &big, &words, t))
     }
 
     /// Olvida todo lo aprendido de una palabra escrita. Devuelve cuántas filas se borraron.
@@ -450,7 +489,10 @@ impl Store {
             "DELETE FROM bigrams WHERE lower(typed) = ?1 OR lower(prev) = ?1 OR lower(form) = ?1",
             params![w],
         )?;
-        Ok(a + b + c)
+        let d = self
+            .conn
+            .execute("DELETE FROM user_words WHERE lower(word) = ?1", params![w])?;
+        Ok(a + b + c + d)
     }
 
     /// Cambia si el archivo se modificó desde fuera (otro proceso): contador de `data_version`.
@@ -463,7 +505,7 @@ impl Store {
     /// Borra todo lo aprendido y compacta el archivo.
     pub fn clear(&mut self) -> Result<()> {
         self.conn.execute_batch(
-            "DELETE FROM corrections; DELETE FROM unknown_words; DELETE FROM bigrams;",
+            "DELETE FROM corrections; DELETE FROM unknown_words; DELETE FROM bigrams; DELETE FROM user_words;",
         )?;
         self.conn.execute_batch("VACUUM")?;
         let _ = self
@@ -527,10 +569,10 @@ mod tests {
     #[test]
     fn migracion_idempotente_y_version_nueva_rechazada() {
         let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
         let mut s = s;
         s.migrate().unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
         s.conn.pragma_update(None, "user_version", 9).unwrap();
         assert!(matches!(s.migrate(), Err(StoreError::TooNew(9))));
     }
@@ -707,7 +749,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&path).unwrap();
-        assert_eq!(s.user_version().unwrap(), 2);
+        assert_eq!(s.user_version().unwrap(), 3);
         assert_eq!(s.stats(5).unwrap().corrections, 1);
         drop(s);
         let _ = std::fs::remove_file(&path);

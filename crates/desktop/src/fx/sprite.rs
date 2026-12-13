@@ -53,7 +53,8 @@ pub fn badge_text(count: u32) -> Option<String> {
 /// de correcciones seguidas que esta píldora resume (≥ 2 añade un distintivo «×N»).
 pub fn build(effect: &Effect, pal: &Palette, s: f32, count: u32) -> Sprite {
     let m = (MARGIN * s).round();
-    let text = effect.to.as_deref().filter(|_| !pal.minimal);
+    let asking = effect.kind == FxKind::Ask;
+    let text = effect.to.as_deref().filter(|_| !pal.minimal || asking);
 
     // Estilo mínimo (o sin texto): una cápsula de color.
     let Some(text) = text else {
@@ -92,13 +93,19 @@ pub fn build(effect: &Effect, pal: &Palette, s: f32, count: u32) -> Sprite {
     } else {
         0.0
     };
-    let badge = badge_text(count);
+    let badge = badge_text(count).filter(|_| !asking);
+    let hint = effect.hint.as_deref().filter(|_| asking);
+    let hpx = (px as f32 * 0.78).round() as i32;
+    let hgap = (10.0 * s).round();
+    let (hw, hh) = hint.map_or((0, 0), |h| text::measure(h, hpx, 400));
     let bgap = (8.0 * s).round();
     let (bw, bh) = badge.as_deref().map_or((0, 0), |b| {
         text::measure(b, (px as f32 * 0.82).round() as i32, WEIGHT)
     });
     let extra = if badge.is_some() {
         bgap + bw as f32
+    } else if hint.is_some() {
+        hgap + hw as f32
     } else {
         0.0
     };
@@ -160,6 +167,16 @@ pub fn build(effect: &Effect, pal: &Palette, s: f32, count: u32) -> Sprite {
         }
     }
 
+    if let Some(h) = hint
+        && let Some(masks) = text::render(h, None, hpx, 400, hw as usize + 4, hh as usize + 2)
+    {
+        let hx = (tx + tw as f32 + hgap).round() as i32;
+        let hy = (cy - hh as f32 / 2.0 - 1.0 * s).round() as i32;
+        let mut dim = pal.text;
+        dim[3] *= 0.6;
+        c.mask(&masks.main, masks.w, masks.h, (hx, hy), dim);
+    }
+
     let th_line = (2.0 * s).max(2.0);
     Sprite {
         anchor: (w as f32 / 2.0, h as f32 / 2.0),
@@ -190,11 +207,25 @@ mod tests {
     use crate::fx::theme::pick;
     use esgram_platform_win::config::FxStyle;
 
+    #[test]
+    fn la_pregunta_lleva_los_atajos_y_ensancha_la_pildora() {
+        let pal = pick(false, false, FxStyle::Glass, FxKind::Ask);
+        let plain = build(&effect(FxKind::Ask, "hoal", "hola"), &pal, 1.0, 1);
+        let mut ask = effect(FxKind::Ask, "hoal", "hola");
+        ask.hint = Some("¿corregir? Ctrl+Shift+Space sí · Ctrl+Shift+Backspace no".into());
+        let with_hint = build(&ask, &pal, 1.0, 1);
+        assert!(with_hint.pill.0 > plain.pill.0 + 100);
+        // Con el estilo mínimo la pregunta conserva su texto (si no, no se podría leer).
+        let min = pick(false, false, FxStyle::Minimal, FxKind::Ask);
+        assert!(build(&ask, &min, 1.0, 1).pill.1 > 10);
+    }
+
     fn effect(kind: FxKind, from: &str, to: &str) -> Effect {
         Effect {
             kind,
             from: Some(from.into()),
             to: Some(to.into()),
+            hint: None,
         }
     }
 
@@ -239,6 +270,7 @@ mod tests {
             kind: FxKind::Replace,
             from: None,
             to: None,
+            hint: None,
         };
         let s = build(&e, &pal, 1.0, 1);
         assert_eq!(s.pill.0, 18);

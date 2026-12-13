@@ -312,6 +312,55 @@ fn save_names(text: String, stamp_seen: Stamp) -> Result<NamesFile, String> {
     read_names()
 }
 
+#[derive(Serialize)]
+struct PackImport {
+    file: NamesFile,
+    name: String,
+    added: usize,
+    skipped: usize,
+}
+
+/// Importa un paquete de diccionario (S19): suma sus entradas a `nombres.txt` sin pisar las
+/// del usuario. Valida todo antes de escribir; si algo falla no se toca el archivo.
+#[tauri::command]
+fn import_pack(text: String, stamp_seen: Stamp) -> Result<PackImport, String> {
+    let pack = esgram_dictionary::pack::parse_pack(&text).map_err(|e| e.to_string())?;
+    let path = paths::names_path();
+    if stamp(&path).unwrap_or((0, 0)) != stamp_seen {
+        return Err("conflicto: nombres.txt cambió fuera de esta ventana".into());
+    }
+    let existing = if path.exists() {
+        std::fs::read_to_string(&path).map_err(|e| format!("no se pudo leer nombres.txt: {e}"))?
+    } else {
+        config::NAMES_TEMPLATE.to_string()
+    };
+    let merged =
+        esgram_dictionary::pack::merge_into(&existing, &pack).map_err(|e| e.to_string())?;
+    if merged.added > 0 {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        write_atomic(&path, &merged.text)?;
+    }
+    Ok(PackImport {
+        file: read_names()?,
+        name: pack.name,
+        added: merged.added,
+        skipped: merged.skipped,
+    })
+}
+
+/// Escribe un paquete con lo que hay ahora en `nombres.txt` (para compartirlo).
+#[tauri::command]
+fn export_pack(name: String, description: String) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("el paquete necesita un nombre".into());
+    }
+    let names = read_names()?;
+    esgram_dictionary::pack::export_pack(&name, &description, &names.text)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Serialize, Default)]
 struct StatsView {
     exists: bool,
@@ -363,6 +412,8 @@ fn main() {
             clear_learned,
             read_names,
             save_names,
+            import_pack,
+            export_pack,
             get_stats,
             engine_running
         ])
@@ -388,7 +439,7 @@ mod tests {
     #[test]
     fn archivo_roto_no_rompe_la_lectura() {
         let v = effective_values("[engine\n");
-        assert_eq!(v["typos"]["mode"], "off");
+        assert_eq!(v["typos"]["mode"], "suggest");
     }
 
     #[test]

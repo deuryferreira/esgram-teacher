@@ -14,6 +14,12 @@ pub struct PersonalProfile {
     context_order: HashMap<(String, String), Vec<(String, i64)>>,
     /// (anterior, escrita) → forma que se autocorrige con ese contexto.
     context_auto: HashMap<(String, String), String>,
+    /// escrita → forma de un typo que el usuario siempre acepta.
+    typo_auto: HashMap<String, String>,
+    /// Escalones de margen extra para la autocorrección de typos (-1..=2).
+    typo_steps: i32,
+    /// Palabras por las que el usuario pidió no volver a preguntar.
+    ask_blocked: HashSet<String>,
 }
 
 impl PersonalProfile {
@@ -67,8 +73,51 @@ impl PersonalProfile {
         self
     }
 
+    /// Añade lo aprendido sobre errores de tecleo (S21f).
+    pub fn with_typos(
+        mut self,
+        auto: impl IntoIterator<Item = (String, String)>,
+        margin_steps: i32,
+    ) -> Self {
+        self.typo_auto = auto
+            .into_iter()
+            .map(|(t, f)| (t.to_lowercase(), f.to_lowercase()))
+            .collect();
+        self.typo_steps = margin_steps.clamp(-1, 2);
+        self
+    }
+
+    /// Forma a la que se autocorrige un typo que el usuario siempre acepta.
+    pub fn typo_fix(&self, typed: &str) -> Option<&str> {
+        if self.typo_auto.is_empty() {
+            return None;
+        }
+        self.typo_auto
+            .get(&typed.to_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Escalones de 0,5 nat que se suman al margen de la autocorrección de typos.
+    pub fn typo_margin_steps(&self) -> i32 {
+        self.typo_steps
+    }
+
+    /// Añade las palabras por las que no se debe preguntar más (S21i).
+    pub fn with_ask_blocked(mut self, words: impl IntoIterator<Item = String>) -> Self {
+        self.ask_blocked = words.into_iter().map(|w| w.to_lowercase()).collect();
+        self
+    }
+
+    /// ¿El usuario pidió no volver a preguntar por esta palabra?
+    pub fn ask_blocked(&self, word: &str) -> bool {
+        !self.ask_blocked.is_empty() && self.ask_blocked.contains(&word.to_lowercase())
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.exceptions.is_empty()
+        self.ask_blocked.is_empty()
+            && self.typo_auto.is_empty()
+            && self.typo_steps == 0
+            && self.exceptions.is_empty()
             && self.known.is_empty()
             && self.picks.is_empty()
             && self.context_order.is_empty()

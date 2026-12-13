@@ -31,9 +31,9 @@ fn frases_en_us() {
             .unwrap()
             .with_language(Language::EnUs)
             .with_overrides(Overrides::builtin_en_us());
-        // Se piden `¿¡` y typos a propósito: el motor debe ignorarlos fuera de es-419.
+        // Se piden `¿¡` a propósito: el motor debe ignorarlos fuera de es-419.
         let config = EngineConfig {
-            typos: TyposMode::Auto,
+            typos: TyposMode::Off,
             auto_close: true,
             retro_open: true,
         };

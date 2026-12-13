@@ -7,6 +7,7 @@ use super::paint::Color;
 
 const TEAL: [f32; 3] = [0.039, 0.624, 0.549]; // #0A9F8C
 const AMBER: [f32; 3] = [0.961, 0.635, 0.118]; // #F5A21E
+const SKY: [f32; 3] = [0.231, 0.510, 0.965]; // #3B82F6
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
@@ -40,6 +41,7 @@ pub fn pick(light: bool, high_contrast: bool, style: FxStyle, kind: FxKind) -> P
         match kind {
             FxKind::Replace => TEAL,
             FxKind::Undo => AMBER,
+            FxKind::Ask => SKY,
         },
         1.0,
     );
@@ -71,9 +73,51 @@ pub fn pick(light: bool, high_contrast: bool, style: FxStyle, kind: FxKind) -> P
     }
 }
 
-/// ¿El tema de las aplicaciones es claro?
+/// Lee el sistema como mucho cada 5 s: tema, contraste y animaciones cambian muy rara vez y
+/// cada lectura es una llamada al registro o a `SystemParametersInfo`.
+#[cfg(windows)]
+fn cached<T: Copy + 'static>(
+    slot: &'static std::thread::LocalKey<std::cell::Cell<Option<(std::time::Instant, T)>>>,
+    read: fn() -> T,
+) -> T {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    if let Some((at, v)) = slot.get()
+        && at.elapsed() < TTL
+    {
+        return v;
+    }
+    let v = read();
+    slot.set(Some((std::time::Instant::now(), v)));
+    v
+}
+
+#[cfg(windows)]
+thread_local! {
+    static LIGHT: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    static REDUCED: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+    static CONTRAST: std::cell::Cell<Option<(std::time::Instant, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// ¿El tema de las aplicaciones es claro? (con caché de 5 s)
 #[cfg(windows)]
 pub fn system_light() -> bool {
+    cached(&LIGHT, read_system_light)
+}
+
+/// «Reducir animaciones» de Windows. (con caché de 5 s)
+#[cfg(windows)]
+pub fn motion_reduced() -> bool {
+    cached(&REDUCED, read_motion_reduced)
+}
+
+/// Contraste alto de Windows. (con caché de 5 s)
+#[cfg(windows)]
+pub fn high_contrast() -> bool {
+    cached(&CONTRAST, read_high_contrast)
+}
+
+#[cfg(windows)]
+fn read_system_light() -> bool {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0"
         .encode_utf16()
@@ -98,7 +142,7 @@ pub fn system_light() -> bool {
 
 /// «Reducir animaciones» de Windows (`SPI_GETCLIENTAREAANIMATION` apagado).
 #[cfg(windows)]
-pub fn motion_reduced() -> bool {
+fn read_motion_reduced() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
     const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
     let mut on: i32 = 1;
@@ -116,7 +160,7 @@ pub fn motion_reduced() -> bool {
 
 /// ¿Alto contraste activado?
 #[cfg(windows)]
-pub fn high_contrast() -> bool {
+fn read_high_contrast() -> bool {
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
     const SPI_GETHIGHCONTRAST: u32 = 0x42;

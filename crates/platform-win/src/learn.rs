@@ -45,6 +45,7 @@ pub fn to_record(signal: Signal) -> Record {
             outcome: Outcome::Undone,
         },
         Signal::UnknownWord { word } => Record::Unknown { word },
+        Signal::UserWord { word, accepted } => Record::UserWord { word, accepted },
         Signal::ContextChoice {
             prev,
             typed,
@@ -130,7 +131,10 @@ impl LearnHandles {
 
 /// Perfil personal del motor a partir de lo aprendido.
 pub fn to_profile(l: Learned) -> PersonalProfile {
-    PersonalProfile::new(l.exceptions, l.known, l.picks).with_context(l.ctx_order, l.ctx_auto)
+    PersonalProfile::new(l.exceptions, l.known, l.picks)
+        .with_context(l.ctx_order, l.ctx_auto)
+        .with_typos(l.typo_auto, l.typo_margin_steps)
+        .with_ask_blocked(l.ask_blocked)
 }
 
 /// Umbrales del almacén a partir de `[learning]`.
@@ -143,6 +147,7 @@ pub fn thresholds(c: &crate::config::LearningCfg) -> Thresholds {
         context_order: c.context_order,
         context_auto: c.context_auto,
         context_after: i64::from(c.context_after),
+        ..Thresholds::default()
     }
 }
 
@@ -227,7 +232,13 @@ mod tests {
             picks: vec![],
             ctx_order: vec![],
             ctx_auto: vec![("todo".into(), "esta".into(), "está".into())],
+            typo_auto: vec![("porqeu".into(), "porque".into())],
+            typo_margin_steps: 1,
+            ask_blocked: vec!["blablá".into()],
         });
+        assert!(p.ask_blocked("Blablá"));
+        assert_eq!(p.typo_fix("Porqeu"), Some("porque"));
+        assert_eq!(p.typo_margin_steps(), 1);
         assert_eq!(p.context_fix("todo", "esta"), Some("está"));
         assert!(p.is_exception("camion", "camión") && p.knows("esgram"));
         let t = thresholds(&crate::config::Config::default().learning);

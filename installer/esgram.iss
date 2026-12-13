@@ -1,10 +1,10 @@
 ﻿; Instalador de ESGRAM (Inno Setup 6). Se compila con scripts\release.ps1 o a mano:
-;   ISCC.exe /DAppVersion=1.0.0 installer\esgram.iss
+;   ISCC.exe /DAppVersion=1.1.0 installer\esgram.iss
 ; Instala por usuario, sin permisos de administrador. No toca %APPDATA%\esgram (config y
 ; lo aprendido se conservan al actualizar y al desinstalar).
 
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 #define AppName "ESGRAM"
 #define Root ".."
@@ -28,7 +28,11 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-CloseApplications=no
+; Cierra también la ventana de configuración (bloquea esgram-settings.exe) y no relanza nada
+; por su cuenta: ESGRAM se vuelve a abrir en [Run] solo si estaba abierto.
+CloseApplications=yes
+RestartApplications=no
+UsePreviousAppDir=yes
 VersionInfoVersion={#AppVersion}
 
 [Languages]
@@ -60,9 +64,19 @@ Name: "{autoprograms}\Configuración de {#AppName}"; Filename: "{app}\esgram-set
 [Run]
 ; Solo deja «iniciar con Windows» en la configuración; la clave Run la escribe ESGRAM al arrancar.
 Filename: "{app}\esgram.exe"; Parameters: "--autostart-on"; Tasks: autostart; Flags: runhidden
-Filename: "{app}\esgram.exe"; Description: "Iniciar ESGRAM ahora"; Flags: nowait postinstall skipifsilent
+; Actualización: si ESGRAM estaba abierto, se vuelve a abrir solo (también en modo silencioso).
+Filename: "{app}\esgram.exe"; Flags: nowait; Check: WasRunning
+Filename: "{app}\esgram.exe"; Description: "Iniciar ESGRAM ahora"; Flags: nowait postinstall skipifsilent; Check: not WasRunning
 
 [Code]
+var
+  RanBefore: Boolean;
+
+function WasRunning: Boolean;
+begin
+  Result := RanBefore;
+end;
+
 // Pide al corrector en ejecución que termine (libera los archivos y la clave de instancia).
 procedure QuitRunning;
 var
@@ -76,6 +90,8 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
+  // La instancia única de ESGRAM es este mutex: si existe, el corrector está abierto.
+  RanBefore := CheckForMutexes('Local\ESGRAM-instancia');
   QuitRunning;
   Result := '';
 end;

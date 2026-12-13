@@ -51,12 +51,15 @@ enabled = false      # iniciar con Windows
 [effects]
 enabled = true       # animación junto al cursor al reemplazar y al deshacer
 style   = "glass"    # "glass" o "minimal"
+motion  = "light"    # "full" (~60 fps), "light" (usa fps) o "static" (solo un fundido breve)
+clickable = false    # la pregunta de la píldora (typos = "ask") se contesta también con el ratón: clic = sí, clic derecho = no
+fps     = 30         # fotogramas por segundo en "light" (10..=60)
 
 [privacy]
 learn = true         # aprende de tus correcciones; guarda solo palabras sueltas, nunca frases
 
 [typos]
-mode = "off"            # errores de tecleo (`porqeu`): "off", "suggest" (solo con el atajo) o "auto"
+mode = "suggest"        # errores de tecleo (`porqeu`): "off", "suggest" (solo con el atajo), "ask" (pregunta en la píldora) o "auto"
 
 [learning]
 apply = true            # usa lo aprendido: excepciones, palabras propias y orden al ciclar
@@ -101,6 +104,9 @@ struct RawConfig {
 struct RawEffects {
     enabled: bool,
     style: String,
+    motion: String,
+    fps: u32,
+    clickable: bool,
 }
 
 impl Default for RawEffects {
@@ -108,6 +114,9 @@ impl Default for RawEffects {
         Self {
             enabled: true,
             style: "glass".into(),
+            motion: "light".into(),
+            fps: 30,
+            clickable: false,
         }
     }
 }
@@ -119,11 +128,26 @@ pub enum FxStyle {
     Minimal,
 }
 
+/// Cuánto se mueve el efecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FxMotion {
+    /// ~60 fotogramas por segundo.
+    Full,
+    /// `fps` fotogramas por segundo (por defecto 30).
+    Light,
+    /// Solo un fundido breve, sin movimiento ni subrayado animado.
+    Static,
+}
+
 /// Opciones del efecto visual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EffectsCfg {
     pub enabled: bool,
     pub style: FxStyle,
+    pub motion: FxMotion,
+    pub fps: u32,
+    /// La píldora de una pregunta recibe clics (sí / no) sin quitar el foco a la aplicación.
+    pub clickable: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +158,9 @@ struct RawTypos {
 
 impl Default for RawTypos {
     fn default() -> Self {
-        Self { mode: "off".into() }
+        Self {
+            mode: "suggest".into(),
+        }
     }
 }
 
@@ -284,6 +310,8 @@ pub struct Config {
     pub inject_pace_ms: u32,
     /// Atajos activos (los desactivados con `""` no aparecen).
     pub hotkeys: Vec<Hotkey>,
+    /// Los atajos de corregir y deshacer, tal como se escriben (para la pregunta de la píldora).
+    pub ask_keys: (String, String),
     pub exclusion_apps: Vec<String>,
     pub exclusion_remove: Vec<String>,
     /// Idioma de ciertas aplicaciones (nombre normalizado de su `.exe`), sobre `language`.
@@ -379,10 +407,11 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
     let typos = match raw.typos.mode.as_str() {
         "off" => TyposMode::Off,
         "suggest" => TyposMode::Suggest,
+        "ask" => TyposMode::Ask,
         "auto" => TyposMode::Auto,
         other => {
             return Err(ConfigError::Invalid(format!(
-                "[typos] mode: «{other}» no existe (usa \"off\", \"suggest\" o \"auto\")"
+                "[typos] mode: «{other}» no existe (usa \"off\", \"suggest\", \"ask\" o \"auto\")"
             )));
         }
     };
@@ -429,6 +458,10 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
         auto_close: raw.engine.auto_close,
         inject_pace_ms: raw.engine.inject_pace_ms,
         hotkeys: table,
+        ask_keys: (
+            raw.hotkeys.correct.trim().to_string(),
+            raw.hotkeys.undo.trim().to_string(),
+        ),
         exclusion_apps: raw.exclusions.apps,
         exclusion_remove: raw.exclusions.remove,
         app_languages,
@@ -456,6 +489,24 @@ fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
                         "[effects] style: «{other}» no existe (usa \"glass\" o \"minimal\")"
                     )));
                 }
+            },
+            motion: match raw.effects.motion.as_str() {
+                "full" => FxMotion::Full,
+                "light" => FxMotion::Light,
+                "static" => FxMotion::Static,
+                other => {
+                    return Err(ConfigError::Invalid(format!(
+                        "[effects] motion: «{other}» no existe (usa \"full\", \"light\" o \"static\")"
+                    )));
+                }
+            },
+            clickable: raw.effects.clickable,
+            fps: if (10..=60).contains(&raw.effects.fps) {
+                raw.effects.fps
+            } else {
+                return Err(ConfigError::Invalid(
+                    "[effects] fps: debe estar entre 10 y 60".into(),
+                ));
             },
         },
     })
@@ -712,6 +763,21 @@ mod tests {
         let c = parse("[effects]\nenabled = false\nstyle = \"minimal\"\n").unwrap();
         assert!(!c.effects.enabled && c.effects.style == FxStyle::Minimal);
         assert!(parse("[effects]\nstyle = \"neon\"\n").is_err());
+        assert_eq!((d.motion, d.fps), (FxMotion::Light, 30));
+        let m = parse("[effects]\nmotion = \"static\"\nfps = 15\n")
+            .unwrap()
+            .effects;
+        assert_eq!((m.motion, m.fps), (FxMotion::Static, 15));
+        assert!(parse("[effects]\nmotion = \"loco\"\n").is_err());
+        assert!(!parse("").unwrap().effects.clickable);
+        assert!(
+            parse("[effects]\nclickable = true\n")
+                .unwrap()
+                .effects
+                .clickable
+        );
+        assert!(parse("[effects]\nfps = 5\n").is_err());
+        assert!(parse("[effects]\nfps = 120\n").is_err());
         assert!(parse("[effects]\ncolor = 1\n").is_err());
     }
 
@@ -729,7 +795,16 @@ mod tests {
 
     #[test]
     fn typos_modo() {
-        assert_eq!(Config::default().typos, TyposMode::Off);
+        assert_eq!(Config::default().typos, TyposMode::Suggest);
+        assert_eq!(
+            parse("[typos]\nmode = \"ask\"\n").unwrap().typos,
+            TyposMode::Ask
+        );
+        assert_eq!(
+            parse("[typos]\nmode = \"off\"\n").unwrap().typos,
+            TyposMode::Off,
+            "quien tiene `off` explícito no cambia"
+        );
         assert_eq!(
             parse("[typos]\nmode = \"auto\"\n").unwrap().typos,
             TyposMode::Auto

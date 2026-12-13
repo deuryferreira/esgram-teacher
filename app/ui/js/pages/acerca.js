@@ -11,7 +11,7 @@ export function render(root) {
     el(
       "dl",
       { class: "about" },
-      ...item("Versión del motor", `v${d.version}`),
+      ...item("Versión de ESGRAM", `v${d.version}`),
       ...item("Configuración", d.config_path),
       ...item("Nombres propios", d.names_path),
       ...item("Lo aprendido", d.learn_path),

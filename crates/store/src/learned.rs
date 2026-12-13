@@ -21,6 +21,11 @@ pub struct Thresholds {
     pub context_auto: bool,
     /// Elecciones necesarias (en ≥ 2 días) para autocorregir por contexto.
     pub context_after: i64,
+    /// Veces que un error de tecleo se aceptó (o se eligió con el atajo) para autocorregirlo
+    /// siempre, incluso con `[typos] mode = "suggest"`.
+    pub typo_after: i64,
+    /// Sube o baja la exigencia de la autocorrección de typos según la tasa de deshacer.
+    pub typo_adaptive: bool,
 }
 
 impl Default for Thresholds {
@@ -33,6 +38,8 @@ impl Default for Thresholds {
             context_order: true,
             context_auto: true,
             context_after: 4,
+            typo_after: 3,
+            typo_adaptive: true,
         }
     }
 }
@@ -67,6 +74,13 @@ pub struct BigramRow {
     pub days: i64,
 }
 
+/// Fila de `user_words`: la respuesta a una pregunta de la píldora.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserWordRow {
+    pub word: String,
+    pub accepted: bool,
+}
+
 /// El perfil personal resultante, en forma de datos simples.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Learned {
@@ -80,12 +94,39 @@ pub struct Learned {
     pub ctx_order: Vec<(String, String, String, i64)>,
     /// (anterior, escrita, forma): contextos con confianza para autocorregir.
     pub ctx_auto: Vec<(String, String, String)>,
+    /// (escrita, forma): errores de tecleo que el usuario siempre acepta; se autocorrigen.
+    pub typo_auto: Vec<(String, String)>,
+    /// Escalones (de 0,5 nat) de margen extra para la autocorrección de typos, de -1 a 2:
+    /// positivo si el usuario deshace muchos, negativo si casi nunca.
+    pub typo_margin_steps: i32,
+    /// Palabras por las que el usuario pidió no volver a preguntar.
+    pub ask_blocked: Vec<String>,
 }
 
 pub fn derive(corr: &[CorrRow], unk: &[UnkRow], big: &[BigramRow], t: &Thresholds) -> Learned {
+    derive_with_words(corr, unk, big, &[], t)
+}
+
+/// Como [`derive`], con las respuestas a las preguntas de la píldora: «sí» → palabra propia al
+/// instante; «no» → no se vuelve a preguntar por ella.
+pub fn derive_with_words(
+    corr: &[CorrRow],
+    unk: &[UnkRow],
+    big: &[BigramRow],
+    words: &[UserWordRow],
+    t: &Thresholds,
+) -> Learned {
     // (escrita, corregida) → (deshechas auto, aceptadas auto, aceptadas ciclo, deshechas ciclo)
     let mut by_pair: BTreeMap<(&str, &str), [i64; 4]> = BTreeMap::new();
+    // (escrita, corregida) → typos aceptados automáticamente (`kind` 4).
+    let mut typo_accepted: BTreeMap<(&str, &str), i64> = BTreeMap::new();
+    let (mut typo_ok, mut typo_undone) = (0i64, 0i64);
     for r in corr {
+        if r.kind == 4 {
+            *typo_accepted.entry((&r.typed, &r.fixed)).or_default() += r.accepted;
+            typo_ok += r.accepted;
+            typo_undone += r.undone;
+        }
         let e = by_pair.entry((&r.typed, &r.fixed)).or_default();
         if r.kind == 3 {
             e[2] += r.accepted;
@@ -103,6 +144,11 @@ pub fn derive(corr: &[CorrRow], unk: &[UnkRow], big: &[BigramRow], t: &Threshold
             out.exceptions.push((typed.to_string(), fixed.to_string()));
         }
         let balance = back - cycle_undone;
+        // Un typo que el usuario acepta o elige siempre, sin deshacerlo nunca: se autocorrige.
+        let chosen = typo_accepted.get(&(typed, fixed)).copied().unwrap_or(0) + balance.max(0);
+        if t.typo_after > 0 && chosen >= t.typo_after && undone == 0 && cycle_undone == 0 {
+            out.typo_auto.push((typed.to_string(), fixed.to_string()));
+        }
         if t.personal_order && balance >= 2 {
             out.picks
                 .push((typed.to_string(), fixed.to_string(), balance));
@@ -118,7 +164,31 @@ pub fn derive(corr: &[CorrRow], unk: &[UnkRow], big: &[BigramRow], t: &Threshold
             out.known.push(u.word.clone());
         }
     }
+    for w in words {
+        if w.accepted {
+            out.known.push(w.word.clone());
+        } else {
+            out.ask_blocked.push(w.word.clone());
+        }
+    }
     out.known.sort();
+    out.known.dedup();
+    out.ask_blocked.sort();
+    // Umbral adaptativo: con suficiente historial, la tasa de deshacer de los typos automáticos
+    // endurece (> 5 %, > 12 %) o afloja (< 1 % con 50+ casos) el margen de decisión.
+    let total = typo_ok + typo_undone;
+    if t.typo_adaptive && total >= 20 {
+        let rate = typo_undone as f64 / total as f64;
+        out.typo_margin_steps = if rate > 0.12 {
+            2
+        } else if rate > 0.05 {
+            1
+        } else if rate < 0.01 && total >= 50 {
+            -1
+        } else {
+            0
+        };
+    }
     derive_context(big, t, &mut out);
     out
 }
@@ -218,6 +288,71 @@ mod tests {
         assert!(d(&[], &[u(2, 10, 12)]).known.is_empty()); // pocas veces
         assert!(d(&[], &[u(5, 10, 10)]).known.is_empty()); // un solo día
         assert_eq!(d(&[], &[u(3, 10, 11)]).known, vec!["esgram".to_string()]);
+    }
+
+    #[test]
+    fn las_respuestas_de_la_pildora_pasan_al_perfil() {
+        let words = [
+            UserWordRow {
+                word: "esgram".into(),
+                accepted: true,
+            },
+            UserWordRow {
+                word: "blablá".into(),
+                accepted: false,
+            },
+        ];
+        let l = derive_with_words(&[], &[], &[], &words, &Thresholds::default());
+        assert_eq!(l.known, vec!["esgram".to_string()]);
+        assert_eq!(l.ask_blocked, vec!["blablá".to_string()]);
+    }
+
+    #[test]
+    fn typos_que_siempre_acepta_se_autocorrigen() {
+        let l = d(&[c("porqeu", "porque", 4, 3, 0)], &[]);
+        assert_eq!(
+            l.typo_auto,
+            vec![("porqeu".to_string(), "porque".to_string())]
+        );
+        // Elegidos con el atajo de ciclo también cuentan.
+        let l = d(&[c("porqeu", "porque", 3, 3, 0)], &[]);
+        assert_eq!(l.typo_auto.len(), 1);
+        // Pocas veces, o con un deshacer: no.
+        assert!(
+            d(&[c("porqeu", "porque", 4, 2, 0)], &[])
+                .typo_auto
+                .is_empty()
+        );
+        assert!(
+            d(&[c("porqeu", "porque", 4, 5, 1)], &[])
+                .typo_auto
+                .is_empty()
+        );
+        assert!(
+            d(&[c("porqeu", "porque", 3, 5, 1)], &[])
+                .typo_auto
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn el_margen_se_adapta_a_la_tasa_de_deshacer() {
+        let steps = |ok, undone| d(&[c("a", "b", 4, ok, undone)], &[]).typo_margin_steps;
+        assert_eq!(steps(10, 2), 0, "pocos datos");
+        assert_eq!(steps(30, 1), 0, "3 %: sin cambio");
+        assert_eq!(steps(25, 3), 1, "10 %: más exigente");
+        assert_eq!(steps(20, 10), 2, "33 %: mucho más exigente");
+        assert_eq!(steps(80, 0), -1, "casi nunca deshace");
+        let off = derive(
+            &[c("a", "b", 4, 20, 10)],
+            &[],
+            &[],
+            &Thresholds {
+                typo_adaptive: false,
+                ..Thresholds::default()
+            },
+        );
+        assert_eq!(off.typo_margin_steps, 0);
     }
 
     #[test]

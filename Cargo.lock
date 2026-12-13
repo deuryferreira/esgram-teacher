@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
  "esgram-engine",
@@ -950,7 +950,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
  "esgram-engine",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-desktop"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
  "esgram-engine",
@@ -971,7 +971,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-dict-tools"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
  "serde",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-dictionary"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "criterion",
  "fst",
@@ -992,14 +992,14 @@ dependencies = [
 
 [[package]]
 name = "esgram-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
 ]
 
 [[package]]
 name = "esgram-platform-win"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "esgram-dictionary",
  "esgram-engine",
@@ -1013,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "esgram-store"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rusqlite",
 ]

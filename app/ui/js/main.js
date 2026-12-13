@@ -47,6 +47,13 @@ function show() {
     if (a.dataset.page === name) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
+  // La versión siempre a la vista: barra lateral y título de la ventana.
+  const v = state.state.data.version;
+  if (v) {
+    const brand = document.querySelector(".brand");
+    if (brand) brand.textContent = `ESGRAM v${v}`;
+    document.title = `ESGRAM ${v} · Configuración`;
+  }
   root.replaceChildren();
   root.classList.toggle("readonly", Boolean(state.state.data.error));
   page.render(root);

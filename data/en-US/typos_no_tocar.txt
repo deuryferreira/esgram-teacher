@@ -1,0 +1,2 @@
+# Palabras en inglés que nunca se tratan como typo (jerga, marcas, términos técnicos). Una por línea.
+gamers

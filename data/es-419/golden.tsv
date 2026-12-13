@@ -141,3 +141,24 @@ Tomas	=
 Rosa	=
 Pilar	=
 jose	~
+
+# La ñ escrita como n (S21e): una palabra desconocida que existe con ñ
+manana	mañana
+Manana	Mañana
+MANANA	MAÑANA
+senor	señor
+espanol	español
+companero	compañero
+ensenar	enseñar
+pequeno	pequeño
+diseno	~
+cumpleanos	cumpleaños
+anos	años
+nino	niño
+ninos	niños
+otono	otoño
+danar	dañar
+nunca	=
+una	=
+pena	=
+

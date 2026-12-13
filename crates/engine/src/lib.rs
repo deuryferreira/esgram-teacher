@@ -73,9 +73,25 @@ pub enum TyposMode {
     Off,
     /// El texto no cambia: el atajo de ciclar ofrece candidatos.
     Suggest,
+    /// Como `Suggest`, y además el motor plantea preguntas (corregir un typo dudoso, aprender
+    /// una palabra) que la píldora muestra y se responden con los atajos de corregir/deshacer.
+    Ask,
     /// Se corrigen solos, con reglas muy estrictas.
     Auto,
 }
+
+/// Una pregunta que el motor plantea con `[typos] mode = "ask"` (S21i). Se contesta con los atajos
+/// de siempre: el de corregir es «sí» y el de deshacer es «no». Caduca con la siguiente tecla.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Question {
+    /// «¿Corregir `typed` a `fixed`?» Sí = reescribe la palabra; no = no vuelve a preguntar.
+    ConfirmFix { typed: String, fixed: String },
+    /// «¿Aprender `word`?» Sí = palabra propia al instante; no = no vuelve a preguntar.
+    LearnWord { word: String },
+}
+
+/// Palabras que deben pasar entre dos preguntas (se multiplica si el usuario las ignora).
+const ASK_COOLDOWN: u32 = 6;
 
 /// Opciones del motor.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -149,6 +165,11 @@ pub enum Signal {
     UnknownWord {
         word: String,
     },
+    /// Respuesta a «¿aprender esta palabra?» (S21i): `accepted` = sí; si no, no volver a preguntar.
+    UserWord {
+        word: String,
+        accepted: bool,
+    },
     /// Con la palabra anterior `prev`, el usuario eligió `form` para `typed` (o lo deshizo).
     /// Solo para el conjunto cerrado de palabras de contexto y con vecina frecuente.
     ContextChoice {
@@ -201,14 +222,25 @@ pub struct Engine {
     detector: Detector,
     /// Idioma con el que se hizo la corrección sin resolver (puede haber cambiado desde entonces).
     unconfirmed_lang: Language,
+    /// Pregunta abierta (S21i) y cuántas se plantearon (el reloj de la píldora).
+    question: Option<Question>,
+    question_seq: u64,
+    /// Palabras cerradas desde la última pregunta y preguntas seguidas sin contestar.
+    words_since_ask: u32,
+    ignored_asks: u32,
+    /// Palabras desconocidas vistas en esta sesión (para preguntar a la segunda vez).
+    seen_unknown: std::collections::HashMap<String, u8>,
+    /// Respuestas de esta sesión: palabras aprendidas y palabras por las que no preguntar.
+    session_known: std::collections::HashSet<String>,
+    session_blocked: std::collections::HashSet<String>,
 }
 
-/// `¿¡` y los errores de tecleo (teclado y reglas del español) solo valen en es-419.
+/// `¿¡` solo vale en es-419. Los errores de tecleo valen en los dos idiomas (en inglés, solo los
+/// de teclado: sin reglas de ortografía del español ni lista de pegadas).
 fn effective_config(mut config: EngineConfig, language: Language) -> EngineConfig {
     if language != Language::Es419 {
         config.auto_close = false;
         config.retro_open = false;
-        config.typos = TyposMode::Off;
     }
     config
 }
@@ -254,6 +286,97 @@ impl Engine {
             detect: false,
             detector: Detector::default(),
             unconfirmed_lang: Language::Es419,
+            question: None,
+            question_seq: 0,
+            words_since_ask: ASK_COOLDOWN,
+            ignored_asks: 0,
+            seen_unknown: std::collections::HashMap::new(),
+            session_known: std::collections::HashSet::new(),
+            session_blocked: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Decide qué preguntar de una palabra desconocida: un typo con candidato claro, o (a la
+    /// segunda vez que aparece en la sesión) si es una palabra propia.
+    fn maybe_ask(&mut self, typed: &str) {
+        let key = typed.to_lowercase();
+        let seen = {
+            let n = self.seen_unknown.entry(key.clone()).or_insert(0);
+            *n = n.saturating_add(1);
+            *n
+        };
+        if self.seen_unknown.len() > 256 {
+            self.seen_unknown.clear();
+        }
+        if let Some(fixed) = self.dictionary.typo_suggestions(typed).into_iter().next() {
+            if !self.profile.is_exception(typed, &fixed) {
+                self.post_question(Question::ConfirmFix {
+                    typed: typed.to_string(),
+                    fixed,
+                });
+            }
+        } else if seen == 2 && typed.chars().count() >= 4 && typed.chars().all(char::is_alphabetic)
+        {
+            self.post_question(Question::LearnWord {
+                word: typed.to_string(),
+            });
+        }
+    }
+
+    /// La pregunta abierta, si la hay.
+    pub fn question(&self) -> Option<&Question> {
+        self.question.as_ref()
+    }
+
+    /// Cuántas preguntas se han planteado: cambia cada vez que aparece una nueva.
+    pub fn question_seq(&self) -> u64 {
+        self.question_seq
+    }
+
+    fn ask_allowed(&self, word: &str) -> bool {
+        let wait = ASK_COOLDOWN << self.ignored_asks.min(4);
+        let key = word.to_lowercase();
+        self.config.typos == TyposMode::Ask
+            && self.auto
+            && self.words_since_ask >= wait
+            && !self.profile.ask_blocked(word)
+            && !self.session_blocked.contains(&key)
+    }
+
+    fn post_question(&mut self, q: Question) {
+        self.question = Some(q);
+        self.question_seq += 1;
+        self.words_since_ask = 0;
+    }
+
+    /// Contesta la pregunta abierta con el atajo de corregir (`yes`) o el de deshacer.
+    fn answer(&mut self, q: Question, yes: bool) -> Vec<EditAction> {
+        self.ignored_asks = 0;
+        match q {
+            Question::ConfirmFix { typed, .. } if yes => {
+                let _ = typed;
+                self.cycle_last()
+            }
+            Question::ConfirmFix { typed, .. } => {
+                self.session_blocked.insert(typed.to_lowercase());
+                self.emit(Signal::UserWord {
+                    word: typed,
+                    accepted: false,
+                });
+                Vec::new()
+            }
+            Question::LearnWord { word } => {
+                if yes {
+                    self.session_known.insert(word.to_lowercase());
+                } else {
+                    self.session_blocked.insert(word.to_lowercase());
+                }
+                self.emit(Signal::UserWord {
+                    word,
+                    accepted: yes,
+                });
+                Vec::new()
+            }
         }
     }
 
@@ -488,6 +611,9 @@ impl Engine {
 
     /// Procesa un evento y devuelve las ediciones a aplicar (vacío = nada que hacer).
     pub fn on_event(&mut self, event: InputEvent) -> Vec<EditAction> {
+        if self.question.take().is_some() {
+            self.ignored_asks += 1; // caducó sin respuesta
+        }
         let undo = self.undo.take();
         let undone = matches!(event, InputEvent::Backspace)
             && matches!(
@@ -529,6 +655,10 @@ impl Engine {
 
     /// Ejecuta un comando de usuario y devuelve las ediciones a aplicar.
     pub fn on_command(&mut self, command: Command) -> Vec<EditAction> {
+        if let Some(q) = self.question.take() {
+            self.undo = None;
+            return self.answer(q, matches!(command, Command::CorrectOrCycleLast));
+        }
         let undo = self.undo.take();
         match command {
             Command::UndoLast => {
@@ -635,13 +765,57 @@ impl Engine {
         };
         // Lo aprendido: una palabra que el usuario escribe a menudo no es «desconocida», y una
         // corrección que rechazó varias veces ya no se aplica sola.
-        if unknown && (self.profile.knows(&typed) || self.dictionary.is_name(&typed)) {
+        if unknown
+            && (self.profile.knows(&typed)
+                || self.dictionary.is_name(&typed)
+                || self.session_known.contains(&typed.to_lowercase()))
+        {
             unknown = false;
         }
+        self.words_since_ask = self.words_since_ask.saturating_add(1);
         let fixed = fixed.filter(|(f, _)| explicit || !self.profile.is_exception(&typed, f));
         // Errores de tecleo (S14, opt-in): solo palabras desconocidas, sueltas y en minúscula.
         let mut typo = false;
         let fixed = match fixed {
+            // Dos palabras pegadas (`aveces`): también si lo pegado existe en el léxico.
+            None if self.config.typos == TyposMode::Auto
+                && !self.vetoed()
+                && !explicit
+                && !protected
+                && !resumed
+                && self.auto
+                && !self.profile.knows(&typed)
+                && self.typo_candidate_ok(&typed, delimiter)
+                && self.dictionary.glued_fix(&typed).is_some() =>
+            {
+                typo = true;
+                unknown = false;
+                self.dictionary
+                    .glued_fix(&typed)
+                    .filter(|f| !self.profile.is_exception(&typed, f))
+                    .map(|f| (f, Origin::Auto))
+            }
+            // Un typo que el usuario siempre acepta se corrige aunque el modo sea «suggest».
+            None if unknown
+                && self.config.typos != TyposMode::Off
+                && !self.vetoed()
+                && !explicit
+                && !protected
+                && !resumed
+                && self.auto
+                && self.typo_candidate_ok(&typed, delimiter)
+                && self.profile.typo_fix(&typed).is_some() =>
+            {
+                let learned = self.profile.typo_fix(&typed).map(|f| case_like(&typed, f));
+                match learned {
+                    Some(f) if f != typed && !self.profile.is_exception(&typed, &f) => {
+                        typo = true;
+                        unknown = false;
+                        Some((f, Origin::Auto))
+                    }
+                    _ => None,
+                }
+            }
             None if unknown
                 && self.config.typos == TyposMode::Auto
                 && !self.vetoed()
@@ -651,7 +825,8 @@ impl Engine {
                 && self.auto
                 && self.typo_candidate_ok(&typed, delimiter) =>
             {
-                match self.dictionary.typo_fix(&typed) {
+                let extra = self.profile.typo_margin_steps() as f32 * 0.5;
+                match self.dictionary.typo_fix_with(&typed, extra) {
                     Some(f) if !self.profile.is_exception(&typed, &f) => {
                         typo = true;
                         unknown = false; // no es una palabra propia: es un error
@@ -684,6 +859,17 @@ impl Engine {
             });
         }
         let fixed = if protected || !self.auto { None } else { fixed };
+        if fixed.is_none()
+            && unknown
+            && !protected
+            && !resumed
+            && !self.vetoed()
+            && self.config.typos == TyposMode::Ask
+            && self.typo_candidate_ok(&typed, delimiter)
+            && self.ask_allowed(&typed)
+        {
+            self.maybe_ask(&typed);
+        }
 
         let skips_closer = self.takes_closer(delimiter);
         if !skips_closer
@@ -2053,7 +2239,7 @@ mod tests {
             let words: Vec<&str> = match &s {
                 Signal::CorrectionKept { typed, fixed, .. }
                 | Signal::CorrectionUndone { typed, fixed, .. } => vec![typed, fixed],
-                Signal::UnknownWord { word } => vec![word],
+                Signal::UnknownWord { word } | Signal::UserWord { word, .. } => vec![word],
                 Signal::ContextChoice {
                     prev, typed, form, ..
                 } => vec![prev, typed, form],
@@ -2381,6 +2567,164 @@ mod tests {
             Signal::CorrectionUndone { typed, fixed, kind: FixKind::Typo }
                 if typed == "hoal" && fixed == "hola"
         )));
+    }
+
+    #[test]
+    fn un_typo_que_siempre_acepta_se_corrige_aun_en_modo_suggest() {
+        let learned = Arc::new(
+            PersonalProfile::default().with_typos([("hoal".to_string(), "hola".to_string())], 0),
+        );
+        for mode in [TyposMode::Suggest, TyposMode::Auto] {
+            let mut e = typo_engine(mode);
+            e.set_profile(learned.clone());
+            assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hola ");
+        }
+        // Sin lo aprendido, «suggest» no toca; con el modo apagado, tampoco.
+        let mut e = typo_engine(TyposMode::Suggest);
+        assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hoal ");
+        let mut e = typo_engine(TyposMode::Off);
+        e.set_profile(learned);
+        assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hoal ");
+    }
+
+    #[test]
+    fn ask_pregunta_por_un_typo_y_el_atajo_de_corregir_es_si() {
+        let mut e = typo_engine(TyposMode::Ask);
+        assert_eq!(crate::sim::run_script(&mut e, "hoal ").text(), "hoal ");
+        assert_eq!(
+            e.question(),
+            Some(&Question::ConfirmFix {
+                typed: "hoal".into(),
+                fixed: "hola".into()
+            })
+        );
+        assert_eq!(e.question_seq(), 1);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "{ciclar}").text(),
+            "hola ",
+            "sí = corregir"
+        );
+        assert_eq!(e.question(), None);
+    }
+
+    #[test]
+    fn ask_no_deja_de_preguntar_por_esa_palabra_y_no_cambia_el_texto() {
+        let mut e = typo_engine(TyposMode::Ask);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hoal {deshacer}").text(),
+            "hoal "
+        );
+        assert_eq!(e.question(), None);
+        assert!(e.drain_signals().iter().any(|s| matches!(
+            s,
+            Signal::UserWord { word, accepted: false } if word == "hoal"
+        )));
+        // Más tarde, la misma palabra ya no pregunta.
+        crate::sim::run_script(&mut e, "uno dos tres cuatro cinco seis siete hoal ");
+        assert_eq!(e.question(), None);
+    }
+
+    #[test]
+    fn ask_caduca_con_la_siguiente_tecla_y_espera_entre_preguntas() {
+        let mut e = typo_engine(TyposMode::Ask);
+        crate::sim::run_script(&mut e, "hoal x");
+        assert_eq!(e.question(), None, "caducó");
+        // Recién preguntado: otra palabra rota enseguida no pregunta.
+        let mut e = typo_engine(TyposMode::Ask);
+        crate::sim::run_script(&mut e, "hoal ");
+        assert_eq!(e.question_seq(), 1);
+        crate::sim::run_script(&mut e, "trabjo ");
+        assert_eq!(e.question_seq(), 1, "enfriamiento");
+    }
+
+    #[test]
+    fn ask_pregunta_si_aprender_una_palabra_a_la_segunda_vez() {
+        let mut e = typo_engine(TyposMode::Ask);
+        crate::sim::run_script(&mut e, "zorplax ");
+        assert_eq!(e.question(), None, "la primera vez no");
+        crate::sim::run_script(&mut e, "uno dos tres cuatro cinco seis siete zorplax ");
+        assert_eq!(
+            e.question(),
+            Some(&Question::LearnWord {
+                word: "zorplax".into()
+            })
+        );
+        crate::sim::run_script(&mut e, "{ciclar}");
+        assert!(e.drain_signals().iter().any(|s| matches!(
+            s,
+            Signal::UserWord { word, accepted: true } if word == "zorplax"
+        )));
+        // Aprendida en la sesión: ya no es desconocida.
+        crate::sim::run_script(&mut e, "uno dos tres cuatro cinco seis siete zorplax ");
+        assert!(e.drain_signals().iter().all(|s| !matches!(
+            s,
+            Signal::UnknownWord { word } if word == "zorplax"
+        )));
+    }
+
+    #[test]
+    fn suggest_y_off_nunca_preguntan() {
+        for mode in [TyposMode::Suggest, TyposMode::Off] {
+            let mut e = typo_engine(mode);
+            crate::sim::run_script(&mut e, "hoal ");
+            assert_eq!(e.question(), None);
+        }
+    }
+
+    #[test]
+    fn una_palabra_pegada_se_separa_y_se_deshace() {
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "porfavor ").text(),
+            "por favor "
+        );
+        let mut e = typo_engine(TyposMode::Auto);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "porfavor {deshacer}").text(),
+            "porfavor "
+        );
+        let mut e = typo_engine(TyposMode::Off);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "porfavor ").text(),
+            "porfavor "
+        );
+    }
+
+    #[test]
+    fn una_pegada_que_figura_en_el_lexico_tambien_se_separa() {
+        let form = |t: &str, r: u16| Form {
+            text: t.into(),
+            rank: r,
+        };
+        let dict = Dictionary::from_entries(vec![
+            ("aveces".into(), vec![form("aveces", 25_000)]),
+            ("hola".into(), vec![form("hola", 300)]),
+        ])
+        .unwrap();
+        let mut e = Engine::with_config(
+            dict,
+            EngineConfig {
+                typos: TyposMode::Auto,
+                ..EngineConfig::default()
+            },
+        );
+        assert_eq!(
+            crate::sim::run_script(&mut e, "hola aveces ").text(),
+            "hola a veces "
+        );
+    }
+
+    #[test]
+    fn el_margen_aprendido_endurece_la_autocorreccion() {
+        // «tarbajo» solo tiene un candidato, así que el margen no le afecta; lo que sí cambia es
+        // el tope del puntaje con dos candidatos cercanos (ver `typos.rs`).
+        let strict = Arc::new(PersonalProfile::default().with_typos([], 2));
+        let mut e = typo_engine(TyposMode::Auto);
+        e.set_profile(strict);
+        assert_eq!(
+            crate::sim::run_script(&mut e, "tarbajo ").text(),
+            "trabajo "
+        );
     }
 
     #[test]

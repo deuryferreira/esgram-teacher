@@ -274,6 +274,9 @@ fn evaluador_v2_matriz_por_clase_y_longitud() {
         cell.made += 1;
         match (&hit, good) {
             (Some(_), true) => cell.ok += 1,
+            (None, _) if std::env::var_os("TYPO_MISS").is_some() && chars.len() >= 7 => {
+                eprintln!("MISS {kind:?} {w} -> {typo}");
+            }
             (Some(f), false) => {
                 cell.bad += 1;
                 if std::env::var_os("TYPO_DEBUG").is_some() {
@@ -370,4 +373,406 @@ fn negativos_palabras_validas_fuera_del_lexico_no_se_tocan() {
         "{} tocadas (máx. {max}): {touched:?}",
         touched.len()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errores ortográficos del español (S21e): confusiones de grafemas sobre las 20 000 palabras
+// más frecuentes. Una confusión por palabra, en una posición al azar donde aplique.
+// ---------------------------------------------------------------------------------------------
+
+/// (nombre, grafema correcto, error, ¿solo ante e/i?)
+const CONFUSIONS: &[(&str, &str, &str, bool)] = &[
+    ("b→v", "b", "v", false),
+    ("v→b", "v", "b", false),
+    ("c→s (ce/ci)", "c", "s", true),
+    ("s→c (se/si)", "s", "c", true),
+    ("z→s", "z", "s", false),
+    ("ll→y", "ll", "y", false),
+    ("y→ll", "y", "ll", false),
+    ("g→j (ge/gi)", "g", "j", true),
+    ("j→g (je/ji)", "j", "g", true),
+    ("qu→k", "qu", "k", false),
+    ("c→k", "c", "k", false),
+    ("h muda", "h", "", false),
+    ("rr→r", "rr", "r", false),
+    ("x→s", "x", "s", false),
+];
+
+/// Todas las posiciones (índice de byte) donde aplica la confusión.
+fn positions(word: &str, from: &str, front_vowel: bool) -> Vec<usize> {
+    word.match_indices(from)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            !front_vowel
+                || word[i + from.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| "eiéí".contains(c))
+        })
+        .collect()
+}
+
+#[test]
+fn evaluador_ortografia_fonetica() {
+    let Some((dict, words)) = load() else {
+        eprintln!("AVISO: faltan los datos de data/build; evaluación omitida");
+        return;
+    };
+    let mut rng = Lcg(77);
+    let mut by = vec![Cell::default(); CONFUSIONS.len() + 1]; // +1: «h añadida»
+    let mut total = Cell::default();
+    for w in words
+        .iter()
+        .take(20_000)
+        .filter(|w| w.chars().count() >= 5 && w.chars().all(char::is_alphabetic))
+        .filter(|w| w.to_lowercase() == **w)
+    {
+        // Elige una confusión que aplique.
+        let n = CONFUSIONS.len() + 1;
+        let start = rng.next(n);
+        let mut done = None;
+        for k in 0..n {
+            let idx = (start + k) % n;
+            if idx == CONFUSIONS.len() {
+                // h añadida ante una vocal inicial.
+                if w.starts_with(|c| "aeiou".contains(c)) {
+                    done = Some((idx, format!("h{w}")));
+                    break;
+                }
+                continue;
+            }
+            let (_, from, to, fv) = CONFUSIONS[idx];
+            let pos = positions(w, from, fv);
+            if pos.is_empty() {
+                continue;
+            }
+            let i = pos[rng.next(pos.len())];
+            done = Some((idx, format!("{}{}{}", &w[..i], to, &w[i + from.len()..])));
+            break;
+        }
+        let Some((idx, typo)) = done else { continue };
+        if typo == *w || dict.forms(&typo).iter().any(|f| f.text == typo) {
+            continue; // el «error» es otra palabra válida
+        }
+        let hit = dict.typo_fix(&typo);
+        let good = hit
+            .as_ref()
+            .is_some_and(|f| strip_accents(&f.to_lowercase()) == strip_accents(w));
+        for c in [&mut by[idx], &mut total] {
+            c.made += 1;
+            match (&hit, good) {
+                (Some(_), true) => c.ok += 1,
+                (Some(_), false) => c.bad += 1,
+                _ => {}
+            }
+        }
+        if let (Some(f), false) = (&hit, good)
+            && std::env::var_os("TYPO_DEBUG").is_some()
+        {
+            eprintln!("MAL ORTO {w} -> {typo} -> {f}");
+        }
+    }
+    eprintln!("ortografía: precisión% / cobertura% (generados, mal) por confusión");
+    for (i, c) in by.iter().enumerate() {
+        let name = CONFUSIONS.get(i).map_or("h añadida", |c| c.0);
+        eprintln!(
+            "  {name:<14} {:>5.1} / {:>5.1}  ({:>4}, mal {:>2})",
+            c.precision() * 100.0,
+            c.coverage() * 100.0,
+            c.made,
+            c.bad
+        );
+    }
+    eprintln!(
+        "ortografía global: {} generados · precisión {:.2}% · cobertura {:.1}% · errores {}",
+        total.made,
+        total.precision() * 100.0,
+        total.coverage() * 100.0,
+        total.bad
+    );
+    assert!(
+        total.precision() >= 0.99,
+        "precisión ortográfica {}",
+        total.precision()
+    );
+}
+
+#[test]
+fn la_enie_no_cambia_palabras_frecuentes_validas() {
+    let Some((dict, words)) = load() else {
+        eprintln!("AVISO: faltan los datos de data/build; evaluación omitida");
+        return;
+    };
+    let changed: Vec<String> = words
+        .iter()
+        .take(20_000)
+        .filter(|w| w.contains('n') && !w.contains('ñ'))
+        .filter_map(|w| match dict.lookup(w) {
+            esgram_dictionary::Lookup::Unambiguous(f) if f.contains('ñ') => {
+                Some(format!("{w} -> {f}"))
+            }
+            _ => None,
+        })
+        .collect();
+    eprintln!(
+        "palabras frecuentes con n que pasan a ñ: {} {changed:?}",
+        changed.len()
+    );
+    assert!(changed.len() <= 25, "demasiados cambios a ñ: {changed:?}");
+}
+
+/// Herramienta de curación (S21g): `cargo test -p esgram-dictionary --test typos_eval
+/// candidatos_de_3_letras -- --ignored --nocapture` imprime errores de las palabras de 3 letras
+/// más frecuentes (transposición o letra vecina) que no son palabras y apuntan a una sola.
+#[test]
+#[ignore = "herramienta de curación, no una prueba"]
+fn candidatos_de_3_letras() {
+    let Some((dict, words)) = load() else {
+        return;
+    };
+    let top: Vec<&String> = words
+        .iter()
+        .take(2_000)
+        .filter(|w| w.chars().count() == 3 && w.chars().all(char::is_alphabetic))
+        .take(80)
+        .collect();
+    let mut lines = Vec::new();
+    for w in &top {
+        let chars: Vec<char> = w.chars().collect();
+        let mut typos: Vec<String> = Vec::new();
+        for i in 0..2 {
+            let mut v = chars.clone();
+            v.swap(i, i + 1);
+            typos.push(v.into_iter().collect());
+        }
+        for i in 0..3 {
+            for n in neighbors(chars[i]) {
+                let mut v = chars.clone();
+                v[i] = n;
+                typos.push(v.into_iter().collect());
+            }
+        }
+        for t in typos {
+            if t == **w || !dict.forms(&t).is_empty() {
+                continue;
+            }
+            // ¿Apunta a otra palabra frecuente de 3 letras también?
+            let rivals = top
+                .iter()
+                .filter(|o| o.as_str() != w.as_str())
+                .filter(|o| {
+                    let (a, b): (Vec<char>, Vec<char>) = (t.chars().collect(), o.chars().collect());
+                    a.iter().zip(&b).filter(|(x, y)| x != y).count() <= 1
+                        || (a[0] == b[1] && a[1] == b[0] && a[2] == b[2])
+                        || (a[1] == b[2] && a[2] == b[1] && a[0] == b[0])
+                })
+                .count();
+            if rivals == 0 {
+                lines.push(format!("{t}\t{w}"));
+            }
+        }
+    }
+    eprintln!("{}", lines.join("\n"));
+}
+
+#[test]
+#[ignore = "herramienta de curación, no una prueba"]
+fn pegadas_en_el_lexico() {
+    let Some((dict, _)) = load() else {
+        return;
+    };
+    for w in [
+        "aveces",
+        "osea",
+        "porfavor",
+        "enserio",
+        "talvez",
+        "sinembargo",
+        "apesar",
+        "deveras",
+        "almenos",
+        "atravez",
+        "nose",
+        "ahorita",
+        "porsupuesto",
+        "aparte",
+        "sinoque",
+        "porlomenos",
+        "ala",
+        "alos",
+        "dela",
+        "delos",
+    ] {
+        eprintln!(
+            "{w}: formas {:?}",
+            dict.forms(w)
+                .iter()
+                .map(|f| (&f.text, f.rank))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn typos_tsv_esta_bien_curado() {
+    let Some((dict, _)) = load() else {
+        eprintln!("AVISO: faltan los datos de data/build; evaluación omitida");
+        return;
+    };
+    let text = std::fs::read_to_string(repo("data/es-419/typos.tsv")).unwrap();
+    let mut seen = std::collections::HashSet::new();
+    let (mut short, mut glued) = (0, 0);
+    let mut bad: Vec<String> = Vec::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+    {
+        let (typo, form) = line.split_once('\t').expect("typo<TAB>forma");
+        assert!(seen.insert(typo.to_string()), "repetido: {typo}");
+        for w in form.split(' ') {
+            assert!(
+                dict.forms(w).iter().any(|f| f.text == w),
+                "{typo}: la forma `{w}` no existe en el léxico"
+            );
+        }
+        if typo.chars().count() == 3 {
+            short += 1;
+            if !dict.forms(typo).is_empty() {
+                bad.push(format!(
+                    "{typo}: es una palabra válida; no puede ser un typo"
+                ));
+            } else if dict.typo_fix(typo).as_deref() != Some(form) {
+                bad.push(format!("{typo}: no se corrige a `{form}`"));
+            }
+        } else {
+            glued += 1;
+            if !form.contains(' ') {
+                bad.push(format!("{typo}: una pegada vale dos palabras"));
+            } else if dict.typo_fix(typo).as_deref() != Some(form) {
+                bad.push(format!("{typo}: no se corrige a `{form}`"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "entradas mal curadas: {bad:#?}");
+    eprintln!("typos.tsv: {short} de 3 letras · {glued} pegadas");
+    assert!(short + glued >= 60, "al menos 60 entradas curadas");
+}
+
+// ---- Inglés (S21l) ----
+
+fn load_en() -> Option<(Dictionary, Vec<String>)> {
+    use esgram_dictionary::Language;
+    let dict = Dictionary::load(repo("data/build/en-US.esgdict"))
+        .ok()?
+        .with_language(Language::EnUs)
+        .with_overrides(Overrides::builtin_en_us());
+    let words = std::fs::read_to_string(repo("data/build/en-US/en_50k.txt")).ok()?;
+    let words = words
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect();
+    Some((dict, words))
+}
+
+/// Errores sintéticos de las 20 000 palabras inglesas más frecuentes: transposición, letra
+/// repetida, letra omitida y letra vecina. Mide precisión y cobertura de la autocorrección.
+#[test]
+fn evaluador_ingles() {
+    let Some((dict, words)) = load_en() else {
+        eprintln!("AVISO: faltan los datos en-US de data/build; evaluación omitida");
+        return;
+    };
+    let mut rng = Lcg(7);
+    let kinds = ["transpose", "duplicate", "omission", "substitute"];
+    let mut stats = [(0u32, 0u32, 0u32); 4]; // (generados, bien, mal)
+    for w in words
+        .iter()
+        .take(20_000)
+        .filter(|w| w.chars().count() >= 5 && w.chars().all(|c| c.is_ascii_lowercase()))
+    {
+        let chars: Vec<char> = w.chars().collect();
+        for (k, stat) in stats.iter_mut().enumerate() {
+            let mut v = chars.clone();
+            let i = rng.next(chars.len() - 1) + usize::from(k == 3);
+            let i = i.min(chars.len() - 1);
+            match k {
+                0 => v.swap(i.min(chars.len() - 2), i.min(chars.len() - 2) + 1),
+                1 => v.insert(i, chars[i]),
+                2 => {
+                    v.remove(i);
+                }
+                _ => {
+                    let row = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+                    let Some(r) = row.iter().find(|r| r.contains(chars[i])) else {
+                        continue;
+                    };
+                    let rc: Vec<char> = r.chars().collect();
+                    let p = rc.iter().position(|c| *c == chars[i]).unwrap();
+                    let q = if p + 1 < rc.len() { p + 1 } else { p - 1 };
+                    v[i] = rc[q];
+                }
+            }
+            let typo: String = v.into_iter().collect();
+            if typo == *w || !dict.forms(&typo).is_empty() {
+                continue;
+            }
+            stat.0 += 1;
+            match dict.typo_fix(&typo) {
+                Some(f) if f.to_lowercase() == *w => stat.1 += 1,
+                Some(f) => {
+                    stat.2 += 1;
+                    if std::env::var_os("TYPO_DEBUG").is_some() {
+                        eprintln!("MAL-EN {w} -> {typo} -> {f}");
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let (mut made, mut ok, mut bad) = (0, 0, 0);
+    for (k, (m, o, b)) in stats.iter().enumerate() {
+        let prec = f64::from(*o) / f64::from((*o + *b).max(1));
+        eprintln!(
+            "en {:10} generados {m:5}  bien {o:5}  mal {b:3}  precisión {:.2} %  cobertura {:.1} %",
+            kinds[k],
+            prec * 100.0,
+            f64::from(*o) / f64::from((*m).max(1)) * 100.0
+        );
+        made += m;
+        ok += o;
+        bad += b;
+    }
+    let precision = f64::from(ok) / f64::from((ok + bad).max(1));
+    eprintln!(
+        "en global: {made} generados, precisión {:.2} %, cobertura {:.1} %",
+        precision * 100.0,
+        f64::from(ok) / f64::from(made.max(1)) * 100.0
+    );
+    assert!(
+        precision >= 0.97,
+        "precisión en inglés {precision:.4} < 0.97"
+    );
+}
+
+/// Palabras inglesas válidas que no están (o son raras) en el léxico: no deben tocarse.
+#[test]
+fn ingles_no_toca_jerga_ni_marcas() {
+    let Some((dict, _)) = load_en() else {
+        return;
+    };
+    let text = std::fs::read_to_string(repo("data/en-US/typos_neg.txt")).unwrap_or_default();
+    let mut touched = Vec::new();
+    for w in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        if let Some(f) = dict.typo_fix(w)
+            && f != w
+        {
+            touched.push(format!("{w} -> {f}"));
+        }
+    }
+    assert!(touched.is_empty(), "palabras tocadas: {touched:?}");
 }

@@ -1,6 +1,70 @@
-# Typos de 3 letras que el algoritmo general no toca (palabra mal escrita <TAB> forma). Solo con [typos] mode distinto de off.
+# Typos de 3 letras que el algoritmo general no toca (palabra mal escrita <TAB> forma), y palabras
+# pegadas de 4+ letras que valen dos palabras (la forma lleva un espacio). Solo con [typos] mode
+# distinto de off. Curado a mano con la herramienta `candidatos_de_3_letras` de typos_eval.rs;
+# el test `typos_tsv_esta_bien_curado` exige que lo escrito no sea una palabra válida (salvo las
+# pegadas marcadas) y que la forma exista en el léxico.
+# --- 3 letras: transposiciones de las palabras más frecuentes ---
 qeu	que
 lso	los
 lsa	las
 nso	nos
 nsi	sin
+sni	sin
+cno	con
+ocn	con
+rop	por
+nua	una
+uan	una
+dle	del
+edl	del
+ssu	sus
+myu	muy
+uym	muy
+feu	fue
+ufe	fue
+ees	ese
+hya	hay
+vre	ver
+evr	ver
+sno	son
+osn	son
+lye	ley
+fni	fin
+dso	dos
+ods	dos
+tna	tan
+nuo	uno
+sae	sea
+sre	ser
+vzo	voz
+mli	mil
+msi	mis
+lse	les
+esl	les
+tsu	tus
+hyo	hoy
+rye	rey
+slo	sol
+doi	dio
+fiu	fui
+oyr	yo
+sla	las
+isn	sin
+tdo	todo
+cmo	como
+als	las
+ols	los
+pra	para
+nda	nada
+tmb	también
+# --- pegadas: dos palabras escritas juntas ---
+aveces	a veces
+porfavor	por favor
+talvez	tal vez
+sinembargo	sin embargo
+apesar	a pesar
+deveras	de veras
+almenos	al menos
+atravez	a través
+porsupuesto	por supuesto
+porlomenos	por lo menos

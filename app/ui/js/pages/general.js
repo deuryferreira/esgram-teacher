@@ -59,10 +59,11 @@ export function render(root) {
       row("Cerrar ¿ y ¡ automáticamente", "Al escribir «¿» o «¡» inserta también el cierre.", toggle(state, "engine", "auto_close")),
       row(
         "Errores de tecleo",
-        "«Con el atajo» ofrece candidatos al pulsarlo; «Automático» los corrige solos (reglas muy estrictas).",
+        "«Con el atajo» ofrece candidatos al pulsarlo; «Preguntar» los muestra junto al cursor y los respondes con los atajos; «Automático» los corrige solos (reglas muy estrictas).",
         select("typos", "mode", [
           ["off", "Desactivado"],
           ["suggest", "Con el atajo"],
+          ["ask", "Preguntar"],
           ["auto", "Automático"],
         ]),
       ),
@@ -79,6 +80,20 @@ export function render(root) {
         select("effects", "style", [
           ["glass", "Cristal"],
           ["minimal", "Mínimo"],
+        ]),
+      ),
+      row(
+        "Responder con el ratón",
+        "Con «Preguntar», la píldora acepta clic (sí) y clic derecho (no), sin quitar el foco a lo que escribes.",
+        toggle(state, "effects", "clickable"),
+      ),
+      row(
+        "Movimiento del efecto",
+        "«Estático» solo funde; en escritorio remoto o con ahorro de batería se usa solo.",
+        select("effects", "motion", [
+          ["light", "Ligero"],
+          ["full", "Completo"],
+          ["static", "Estático"],
         ]),
       ),
     ),

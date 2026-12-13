@@ -12,6 +12,8 @@ pub enum FxKind {
     Replace,
     /// El usuario deshizo un cambio.
     Undo,
+    /// ESGRAM pregunta (S21j): el texto no ha cambiado; la píldora ofrece la respuesta.
+    Ask,
 }
 
 /// Qué mostrar. `to` es lo que ahora hay en pantalla; `from`, lo que había antes. Ambos son
@@ -21,11 +23,47 @@ pub struct Effect {
     pub kind: FxKind,
     pub from: Option<Box<str>>,
     pub to: Option<Box<str>>,
+    /// Texto secundario tras la palabra (en `Ask`: los atajos de sí y no).
+    pub hint: Option<Box<str>>,
+}
+
+/// Efecto de una pregunta del motor: `from → to` para un typo, o solo la palabra a aprender.
+pub fn ask_effect(from: Option<&str>, to: &str, hint: &str) -> Option<Effect> {
+    let to = single_word(to)?;
+    Some(Effect {
+        kind: FxKind::Ask,
+        from: from
+            .and_then(single_word)
+            .filter(|f| *f != to)
+            .map(Into::into),
+        to: Some(to.into()),
+        hint: Some(hint.into()),
+    })
 }
 
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+static ANSWER: AtomicU8 = AtomicU8::new(0);
+
+/// Respuesta con el ratón a la pregunta de la píldora (S21k). Despierta al bucle del corrector,
+/// que puede estar esperando una tecla.
+pub fn post_answer(yes: bool) {
+    ANSWER.store(if yes { 1 } else { 2 }, Ordering::SeqCst);
+    mark_typed(); // la píldora de la pregunta se despide
+    crate::wake();
+}
+
+/// Recoge la respuesta pendiente, si la hay: `Some(true)` = sí.
+pub fn take_answer() -> Option<bool> {
+    match ANSWER.swap(0, Ordering::SeqCst) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
 
 /// Milisegundos desde el primer uso (≥ 1), reloj común del runner y del hilo del efecto.
 pub fn clock_ms() -> u64 {
@@ -69,7 +107,12 @@ pub fn word_effect(kind: FxKind, before: &str, after: &str) -> Option<Effect> {
         (Some(f), Some(t)) if f != t => (Some(f.into()), Some(t.into())),
         _ => (None, None),
     };
-    Some(Effect { kind, from, to })
+    Some(Effect {
+        kind,
+        from,
+        to,
+        hint: None,
+    })
 }
 
 /// Rango, en caracteres de `to`, de lo que cambió respecto a `from` (prefijo y sufijo comunes).
@@ -91,6 +134,16 @@ pub fn diff_span(from: &str, to: &str) -> Range<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_respuesta_con_el_raton_se_recoge_una_vez() {
+        assert_eq!(take_answer(), None);
+        ANSWER.store(2, Ordering::SeqCst);
+        assert_eq!(take_answer(), Some(false));
+        assert_eq!(take_answer(), None);
+        ANSWER.store(1, Ordering::SeqCst);
+        assert_eq!(take_answer(), Some(true));
+    }
 
     fn texts(e: &Effect) -> (Option<&str>, Option<&str>) {
         (e.from.as_deref(), e.to.as_deref())

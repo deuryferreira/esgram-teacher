@@ -78,6 +78,16 @@ impl Names {
         self.map.is_empty()
     }
 
+    /// Las entradas (clave sin tildes en minúscula, entrada).
+    pub fn entries(&self) -> impl Iterator<Item = (&str, &NameEntry)> {
+        self.map.iter().map(|(k, e)| (k.as_str(), e))
+    }
+
+    /// Busca por clave ya normalizada (minúscula, sin tildes).
+    pub fn get_key(&self, key: &str) -> Option<&NameEntry> {
+        self.map.get(key)
+    }
+
     pub fn get(&self, typed: &str) -> Option<&NameEntry> {
         if self.map.is_empty() {
             return None;

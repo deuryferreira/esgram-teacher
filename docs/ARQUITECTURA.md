@@ -289,7 +289,7 @@ Aprende **qué forma quiere el usuario según la palabra de la izquierda** (`tod
 
 ### 8.5 Errores de tecleo (S14, opt-in)
 
-`[typos] mode = "off" | "suggest" | "auto"` (por defecto `off`).
+`[typos] mode = "off" | "suggest" | "ask" | "auto"` (por defecto `suggest`).
 
 - **Algoritmo** (`dictionary/src/typos.rs`): sin índices nuevos. Se generan las variantes a distancia 1 de la clave (sin tildes) —transposición, letra repetida o de más (vecina de teclado), sustitución por tecla vecina QWERTY-Latam (incluida `n↔ñ`) y letra omitida— y cada una se busca en el `fst` (<1 µs). Descartados: SymSpell (índice de borrados de decenas de MB y arranque más lento) y `fst::automaton::Levenshtein` (sin transposiciones, DFA por consulta).
 - **Confianza (`auto`):** la palabra debe ser `Unknown`, solo letras, sin tildes tecleadas, en minúscula (o capitalizada solo al inicio de línea), no estar en `nombres`/palabras conocidas/lista «no tocar» (`data/es-419/typos_no_tocar.txt`) ni pegada a `. / : @ \ _`. Candidato único o ≥ 20× más frecuente que el segundo, rango ≤ 20 000 (≤ 5 000 con 4 letras); longitud mínima 4 (transposición, repetida), 5 (sustitución) y 6 (omisión, letra de más). Palabras de 3 letras solo desde `data/es-419/typos.tsv`. La forma final pasa por `lookup` (restaura tildes; si es ambigua, no se corrige).

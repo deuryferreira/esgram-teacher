@@ -2,9 +2,21 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
-### Cambiado (después de 1.0.0)
+## [1.1.0] — 2026-12-12
+
+### Cambiado
+- El instalador actualiza por encima de una versión anterior: cierra ESGRAM (y la ventana de configuración) si están abiertos y vuelve a abrir ESGRAM al terminar. La versión se ve en la bandeja (tooltip y menú), en el título y la barra lateral de la ventana de configuración, y en «Acerca de».
 - La animación de la píldora es más ligera: sin zoom, ~780 ms, ~30 fps, y no se redibuja mientras está quieta (10–12 fotogramas por efecto en vez de ~60). `ESGRAM_FX_TRACE=1` registra sus medidas en `%TEMP%\esgram-fx-trace.log`.
 - Arreglo: ESGRAM ya no se pausa solo («El sistema tardó en responder») al teclear rápido mientras escribe una corrección larga; la inyección marca latido al watchdog.
+- Paquetes de diccionario (`.esgpack`): importa o exporta listas de palabras por tema desde la pestaña Diccionario; se suman sin pisar lo tuyo (`docs/PAQUETES.md`).
+- Errores de tecleo por defecto en `suggest` (sugerencias con el atajo) y nuevo modo `ask`: la píldora pregunta «¿corregir?» o «¿aprender?» y se contesta con los atajos de siempre (o con el ratón si activas `[effects] clickable`). Preguntas espaciadas para no cansar.
+- Errores de tecleo también en inglés (solo de teclado; 99,2 % de precisión en la evaluación) y sugerencias de dos errores en palabras largas.
+- Errores de tecleo: 63 entradas curadas, con palabras pegadas que se separan (`aveces` → `a veces`, `porfavor` → `por favor`, `atravez` → `a través`) y typos de 3 letras (`cno` → `con`).
+- Lo que aprendes en errores de tecleo: si aceptas o eliges con el atajo la misma corrección 3 veces sin deshacerla, se aplica sola aunque el modo sea `suggest`; y si deshaces muchos typos automáticos, ESGRAM se vuelve más exigente (y menos si casi nunca deshaces).
+- Una palabra con `ñ` escrita con `n` se corrige sola, sin activar el modo de typos: `manana` → `mañana`, `senor` → `señor`, `espanol`, `companero`, `anos` → `años`. Si hay dos opciones (`diseno`: diseño/diseñó) se ofrece por el ciclo.
+- Errores de tecleo: confusiones de ortografía del español (b/v, c/s/z, g/j, h muda, ll/y, qu/k, rr, x/s); precisión medida 99,4 %, cobertura 77 %.
+- Errores de tecleo: ahora también se corrigen palabras con tilde si la forma final conserva las tildes escritas (`aumenntó` → `aumentó`); cobertura medida 59,5 % → 69,2 % con precisión 99,4 % (modo `[typos] mode = "auto"`).
+- Nuevo `[effects] motion` (`light`, `full`, `static`) y `fps`; en escritorio remoto o con ahorro de batería el efecto solo funde.
 - Evaluador de typos v2 (por clase de error y longitud, palabras con tilde y 224 palabras válidas que no deben tocarse); `firmware` y `chamos` dejan de «corregirse».
 
 ## [1.0.0] — pendiente de publicar

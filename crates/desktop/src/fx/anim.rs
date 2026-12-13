@@ -1,5 +1,7 @@
 //! Línea de tiempo del efecto: funciones puras del tiempo (en ms), sin reloj ni ventana.
 
+use esgram_platform_win::config::FxMotion;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     /// 0 (invisible) a 1.
@@ -33,6 +35,25 @@ fn span(t: f32, from: f32, to: f32) -> f32 {
     ((t - from) / (to - from)).clamp(0.0, 1.0)
 }
 
+/// Movimiento efectivo: la configuración, rebajada a «estático» en escritorio remoto o con
+/// ahorro de batería (pintar a mano por RDP es caro y en portátil gasta batería).
+pub fn effective_motion(cfg: FxMotion, remote: bool, saver: bool) -> FxMotion {
+    if remote || saver {
+        FxMotion::Static
+    } else {
+        cfg
+    }
+}
+
+/// Milisegundos entre fotogramas para un movimiento y unos `fps` configurados.
+pub fn frame_ms(motion: FxMotion, fps: u32) -> u32 {
+    match motion {
+        FxMotion::Full => 16,
+        FxMotion::Light => (1000 / fps.clamp(10, 60)).max(1),
+        FxMotion::Static => 66,
+    }
+}
+
 // Tiempos en ms.
 // Sin escala (S21b): el zoom obligaba a remuestrear todos los píxeles en cada fotograma; ahora
 // solo cambian opacidad (alfa constante), posición (de la ventana) y el subrayado.
@@ -62,6 +83,8 @@ pub struct Timeline {
     skip_entry: bool,
     /// Salida adelantada (inicio, fin) en tiempo local, por `dismiss`.
     exit: Option<(f32, f32)>,
+    /// Permanencia extra (ms): una pregunta (`Ask`) espera la respuesta más que un aviso.
+    hold: f32,
 }
 
 impl Timeline {
@@ -72,7 +95,14 @@ impl Timeline {
             reduced,
             skip_entry: false,
             exit: None,
+            hold: 0.0,
         }
+    }
+
+    /// Alarga la permanencia `ms` milisegundos (la salida adelantada por teclear no cambia).
+    pub fn with_hold(mut self, ms: f32) -> Self {
+        self.hold = ms.max(0.0);
+        self
     }
 
     /// Un efecto nuevo mientras hay otro: si el actual ya se ve (opacidad > 0,5) y no está
@@ -88,6 +118,7 @@ impl Timeline {
             reduced: self.reduced,
             skip_entry: visible,
             exit: None,
+            hold: 0.0,
         }
     }
 
@@ -106,22 +137,24 @@ impl Timeline {
         if let Some((a, _)) = self.exit {
             return a;
         }
-        if self.reduced {
-            REDUCED_EXIT_START
-        } else {
-            EXIT_START
-        }
+        self.hold
+            + if self.reduced {
+                REDUCED_EXIT_START
+            } else {
+                EXIT_START
+            }
     }
 
     fn exit_end(&self) -> f32 {
         if let Some((_, b)) = self.exit {
             return b;
         }
-        if self.reduced {
-            REDUCED_EXIT_END
-        } else {
-            EXIT_END
-        }
+        self.hold
+            + if self.reduced {
+                REDUCED_EXIT_END
+            } else {
+                EXIT_END
+            }
     }
 
     /// El usuario sigue escribiendo: la píldora sale antes (tras un mínimo visible), con una
@@ -200,6 +233,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn una_pregunta_espera_mas_y_se_va_al_seguir_escribiendo() {
+        let t = Timeline::new(0.0, false, false).with_hold(3500.0);
+        assert!(t.sample(2000.0).unwrap().opacity > 0.99);
+        assert!(t.sample(4100.0).unwrap().opacity > 0.0);
+        assert!(t.sample(4400.0).is_none());
+        assert!(t.duration() > 4000.0);
+        // Teclear la despide igual de rápido que a un aviso.
+        let d = t.dismiss(500.0);
+        assert!(d.sample(500.0 + 380.0 + 150.0).is_none());
+    }
+
+    #[test]
     fn easings_van_de_0_a_1() {
         for f in [ease_out_cubic, ease_in_cubic, ease_in_out_cubic] {
             assert_eq!(f(0.0), 0.0);
@@ -248,6 +293,19 @@ mod tests {
         assert_eq!(tl.sample(0.0).unwrap().opacity, 0.0);
         assert!((tl.sample(500.0).unwrap().opacity - 1.0).abs() < 1e-6);
         assert!(tl.sample(900.0).is_none());
+    }
+
+    #[test]
+    fn el_movimiento_se_rebaja_en_remoto_o_con_ahorro() {
+        use FxMotion::*;
+        assert_eq!(effective_motion(Full, false, false), Full);
+        assert_eq!(effective_motion(Light, true, false), Static);
+        assert_eq!(effective_motion(Full, false, true), Static);
+        assert_eq!(
+            (frame_ms(Full, 30), frame_ms(Light, 30), frame_ms(Light, 60)),
+            (16, 33, 16)
+        );
+        assert!(frame_ms(Static, 30) > frame_ms(Light, 30));
     }
 
     #[test]

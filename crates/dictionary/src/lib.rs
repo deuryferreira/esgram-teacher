@@ -6,6 +6,7 @@
 pub mod esgdict;
 pub mod names;
 pub mod overrides;
+pub mod pack;
 pub mod typos;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -279,6 +280,54 @@ impl Dictionary {
         texts.iter().map(|t| match_case(typed, t)).collect()
     }
 
+    /// Palabras desconocidas escritas con `n` donde el español lleva `ñ` (`manana`, `senor`,
+    /// `espanol`, `companero`): se prueba cada subconjunto de las `n` (hasta 6) como `ñ` y se
+    /// queda con las que existen en el léxico. Una sola → corrección; varias → ambigua.
+    ///
+    /// `typed_rank`: si lo escrito ya es una palabra válida (`anos`, `ano`), solo se cambia
+    /// cuando la forma con `ñ` es al menos `ENIE_DOMINANCE` veces más frecuente.
+    fn enie_fix(&self, typed: &str, typed_rank: Option<u16>) -> Option<Lookup> {
+        if self.language != Language::Es419 || typed.contains('ñ') || typed.contains('Ñ') {
+            return None;
+        }
+        // Solo palabras de 4+ letras que no sean un nombre propio (`Dana`).
+        if typed.chars().count() < 4 || self.is_name(typed) {
+            return None;
+        }
+        let lower = typed.to_lowercase();
+        let ns: Vec<usize> = lower
+            .char_indices()
+            .filter(|&(_, c)| c == 'n')
+            .map(|(i, _)| i)
+            .collect();
+        if ns.is_empty() || ns.len() > 6 {
+            return None;
+        }
+        let mut found: Vec<Form> = Vec::new();
+        for mask in 1u32..(1 << ns.len()) {
+            let mut v = lower.clone();
+            // De derecha a izquierda para no desplazar los índices (`ñ` ocupa 2 bytes).
+            for (bit, &i) in ns.iter().enumerate().rev() {
+                if mask & (1 << bit) != 0 {
+                    v.replace_range(i..=i, "ñ");
+                }
+            }
+            for f in self.forms(&v) {
+                let frequent = f.rank != NO_RANK
+                    && f.rank <= ENIE_MAX_RANK
+                    && typed_rank.is_none_or(|r| u32::from(f.rank) * ENIE_DOMINANCE < u32::from(r));
+                if is_lowercase(&f.text) && frequent && !found.iter().any(|g| g.text == f.text) {
+                    found.push(f);
+                }
+            }
+        }
+        match prune_rare(found).as_slice() {
+            [] => None,
+            [only] => Some(Lookup::Unambiguous(match_case(typed, &only.text))),
+            _ => Some(Lookup::Ambiguous),
+        }
+    }
+
     /// Formas válidas de la palabra escrita (con o sin tildes), más frecuentes primero.
     pub fn forms(&self, typed: &str) -> Vec<Form> {
         self.index
@@ -318,7 +367,8 @@ impl Dictionary {
         let lower = typed.to_lowercase();
         let mut candidates = self.forms(typed);
         if candidates.is_empty() {
-            return Lookup::Unknown;
+            // `manana` → `mañana`: una palabra desconocida con `n` que existe con `ñ`.
+            return self.enie_fix(typed, None).unwrap_or(Lookup::Unknown);
         }
         let typed_capitalized = typed.chars().next().is_some_and(char::is_uppercase);
 
@@ -326,6 +376,19 @@ impl Dictionary {
         // Si es la única forma (`mexico` → `México`) se conserva.
         if !typed_capitalized && candidates.iter().any(|f| is_lowercase(&f.text)) {
             candidates.retain(|f| is_lowercase(&f.text));
+        }
+
+        // Lo escrito es válido pero rarísimo y existe su versión con `ñ` mucho más frecuente
+        // (`anos` → `años`): casi seguro es la `ñ` sin teclear.
+        let typed_rank = candidates
+            .iter()
+            .filter(|f| f.text.to_lowercase() == lower)
+            .map(|f| if f.rank == NO_RANK { u16::MAX } else { f.rank })
+            .min();
+        if let Some(r) = typed_rank
+            && let Some(fix) = self.enie_fix(typed, Some(r))
+        {
+            return fix;
         }
 
         // Lo escrito ya es válido: no se toca. (Aunque existan otras formas, el usuario pudo
@@ -350,6 +413,11 @@ const RARITY_FACTOR: u32 = 50;
 
 /// Máximo de alternativas que ofrece el atajo de ciclado (sin contar lo escrito).
 pub const MAX_CYCLE: usize = 4;
+
+/// La forma con `ñ` debe ser al menos tantas veces más frecuente para corregir una palabra válida.
+const ENIE_DOMINANCE: u32 = 20;
+/// …y la forma con `ñ` debe ser una palabra común (rango ≤ 20 000).
+const ENIE_MAX_RANK: u16 = 20_000;
 
 fn prune_rare(candidates: Vec<Form>) -> Vec<Form> {
     let Some(best) = candidates

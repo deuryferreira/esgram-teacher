@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 use esgram_dictionary::{Dictionary, Language};
-use esgram_engine::{Command, EditAction, Engine, InputEvent};
+use esgram_engine::{Command, EditAction, Engine, InputEvent, Question};
 use esgram_store::Record;
 
 use crate::config::Config;
@@ -198,6 +198,7 @@ pub fn run(
     let mut shown_language = engine.language();
     notify(Notice::Language(shown_language));
     let mut fg_seq = 0u64;
+    let mut asked = 0u64;
     let mut lang_sync = LanguageSync::default();
     while let Some(item) = hook.next_item() {
         // Idioma de la aplicación en primer plano (antes de procesar la tecla).
@@ -214,6 +215,17 @@ pub fn run(
             emit: &mut on_effect,
         };
         process(&mut hook, &mut engine, item, verbose, &mut notify, fx);
+        if let Some(yes) = crate::effect::take_answer()
+            && engine.question().is_some()
+        {
+            let command = if yes {
+                Command::CorrectOrCycleLast
+            } else {
+                Command::UndoLast
+            };
+            run_command(&mut hook, &mut engine, command, verbose, &mut notify, fx);
+        }
+        fx.ask(&hook, &engine, &mut asked, &config.ask_keys);
         drop(guard);
         loop {
             match ctrl.try_recv() {
@@ -292,6 +304,17 @@ struct Fx<'a> {
 }
 
 impl Fx<'_> {
+    /// Si el motor acaba de plantear una pregunta (S21j), la píldora la muestra con los atajos.
+    fn ask(&mut self, hook: &InputHook, engine: &Engine, asked: &mut u64, keys: &(String, String)) {
+        let seq = engine.question_seq();
+        if seq == *asked {
+            return;
+        }
+        *asked = seq;
+        let effect = engine.question().and_then(|q| ask_to_effect(q, keys));
+        self.show(hook, effect);
+    }
+
     fn show(&mut self, hook: &InputHook, effect: Option<Effect>) {
         if self.enabled
             && !hook.is_excluded()
@@ -300,6 +323,21 @@ impl Fx<'_> {
             (self.emit)(effect);
         }
     }
+}
+
+/// El efecto de una pregunta del motor. Sin atajos configurados no hay cómo contestar: nada.
+fn ask_to_effect(q: &Question, keys: &(String, String)) -> Option<Effect> {
+    if keys.0.is_empty() || keys.1.is_empty() {
+        return None;
+    }
+    let (from, to, lead) = match q {
+        Question::ConfirmFix { typed, fixed } => {
+            (Some(typed.as_str()), fixed.as_str(), "¿corregir?")
+        }
+        Question::LearnWord { word } => (None, word.as_str(), "¿aprender?"),
+    };
+    let hint = format!("{lead} {} sí · {} no", keys.0, keys.1);
+    crate::effect::ask_effect(from, to, &hint)
 }
 
 /// Ejecuta un comando explícito (ciclar/deshacer) sobre lo que haya antes del cursor.
@@ -458,6 +496,43 @@ fn process(
 mod tests {
     use super::*;
     use crate::config;
+
+    #[test]
+    fn la_pregunta_se_convierte_en_efecto_con_los_atajos() {
+        let keys = (
+            "Ctrl+Shift+Space".to_string(),
+            "Ctrl+Shift+Backspace".to_string(),
+        );
+        let e = ask_to_effect(
+            &Question::ConfirmFix {
+                typed: "hoal".into(),
+                fixed: "hola".into(),
+            },
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(e.kind, FxKind::Ask);
+        assert_eq!(e.from.as_deref(), Some("hoal"));
+        assert_eq!(e.to.as_deref(), Some("hola"));
+        assert!(e.hint.as_deref().unwrap().contains("Ctrl+Shift+Space sí"));
+        let l = ask_to_effect(
+            &Question::LearnWord {
+                word: "zorplax".into(),
+            },
+            &keys,
+        )
+        .unwrap();
+        assert_eq!(l.from, None);
+        assert!(l.hint.as_deref().unwrap().starts_with("¿aprender?"));
+        // Sin atajo de deshacer no hay cómo decir «no»: no se pregunta.
+        assert!(
+            ask_to_effect(
+                &Question::LearnWord { word: "x".into() },
+                &(keys.0, String::new())
+            )
+            .is_none()
+        );
+    }
 
     fn cfg() -> Config {
         config::parse("[languages]\nen-US = [\"slack.exe\"]\n").unwrap()

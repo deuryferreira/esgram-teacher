@@ -76,6 +76,9 @@ fn main() {
     let handle = fx::spawn(EffectsCfg {
         enabled: true,
         style,
+        motion: esgram_platform_win::config::FxMotion::Light,
+        fps: 30,
+        clickable: false,
     });
     let effect = |kind: FxKind| {
         let (f, t) = if kind == FxKind::Replace {
@@ -87,6 +90,7 @@ fn main() {
             kind,
             from: Some(f.as_str().into()),
             to: Some(t.as_str().into()),
+            hint: None,
         }
     };
     println!("Pon el cursor de texto en otra ventana: el efecto aparece en {delay} s.");
@@ -129,6 +133,7 @@ fn dump_frames(dir: &str, from: &str, to: &str) {
             kind,
             from: Some(f.into()),
             to: Some(t_.into()),
+            hint: None,
         };
         let pal = theme::pick(light, false, FxStyle::Glass, kind);
         let sp = sprite::build(&e, &pal, 1.5, 1);

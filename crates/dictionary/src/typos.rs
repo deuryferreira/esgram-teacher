@@ -6,18 +6,26 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::{Dictionary, Lookup, MAX_CYCLE, NO_RANK, match_case, strip_accents};
+use crate::{Dictionary, Language, Lookup, MAX_CYCLE, NO_RANK, match_case, strip_accents};
 
 const TYPOS_TSV: &str = include_str!("../../../data/es-419/typos.tsv");
 const NO_TOCAR: &str = include_str!("../../../data/es-419/typos_no_tocar.txt");
+const NO_TOCAR_EN: &str = include_str!("../../../data/en-US/typos_no_tocar.txt");
 
 /// Reglas de confianza de la autocorrección (fijadas por el test de oro).
 pub const AUTO_MAX_RANK: u16 = 20_000;
 pub const AUTO_MAX_RANK_4: u16 = 5_000;
-/// El mejor candidato debe ser ≥ 20 veces más frecuente que el segundo (rango ≈ 1/frecuencia).
-pub const DOMINANCE: u32 = 20;
+/// El mejor candidato debe ganar al segundo por este margen de coste (en nats): con rango ≈
+/// 1/frecuencia, `ln 20` equivale a «≥ 20 veces más frecuente» cuando las clases pesan igual.
+pub const MARGIN: f32 = 3.0;
 /// Las sugerencias del ciclo son más laxas.
 pub const SUGGEST_MAX_RANK: u16 = 50_000;
+
+const PEN_EASY: f32 = 0.0;
+const PEN_SUBSTITUTE: f32 = 0.7;
+const PEN_EXTRA: f32 = 0.9;
+const PEN_OMISSION: f32 = 1.0;
+const PEN_SPELLING: f32 = 0.6;
 
 const ALPHABET: &str = "abcdefghijklmnopqrstuvwxyzñ";
 const ROWS: [&str; 3] = ["qwertyuiop", "asdfghjklñ", "zxcvbnm"];
@@ -57,14 +65,28 @@ enum Class {
     Extra,
     Omission,
     Substitute,
+    /// Confusión de grafemas del español (b/v, c/s/z, ll/y, g/j, h muda…).
+    Spelling,
 }
 
 impl Class {
+    /// Coste de la clase de error (nats; menor = error más probable). Con el coste de rango
+    /// `ln(rango + 1)` forma el puntaje del canal ruidoso: `ln P(palabra) + ln P(error | palabra)`.
+    fn penalty(self) -> f32 {
+        match self {
+            Class::Transpose | Class::Duplicate => PEN_EASY,
+            Class::Substitute => PEN_SUBSTITUTE,
+            Class::Extra => PEN_EXTRA,
+            Class::Omission => PEN_OMISSION,
+            Class::Spelling => PEN_SPELLING,
+        }
+    }
+
     /// Longitud mínima de la palabra para autocorregir esta clase.
     fn min_len(self) -> usize {
         match self {
             Class::Transpose | Class::Duplicate => 4,
-            Class::Substitute => 5,
+            Class::Substitute | Class::Spelling => 5,
             Class::Extra | Class::Omission => 6,
         }
     }
@@ -118,35 +140,136 @@ fn variants(key: &[char], lax: bool) -> Vec<(String, Class)> {
     out
 }
 
+/// Confusiones de grafemas (en ambos sentidos) sobre la clave sin tildes. El léxico decide
+/// después qué candidato existe; aquí solo se generan.
+const SPELLING_RULES: &[(&str, &str)] = &[
+    ("b", "v"),
+    ("v", "b"),
+    ("c", "s"),
+    ("s", "c"),
+    ("c", "z"),
+    ("z", "c"),
+    ("s", "z"),
+    ("z", "s"),
+    ("ll", "y"),
+    ("y", "ll"),
+    ("ge", "je"),
+    ("je", "ge"),
+    ("gi", "ji"),
+    ("ji", "gi"),
+    ("qu", "k"),
+    ("k", "qu"),
+    ("c", "k"),
+    ("k", "c"),
+    ("rr", "r"),
+    ("r", "rr"),
+    ("x", "s"),
+    ("s", "x"),
+    ("ns", "s"),
+    ("h", ""),
+];
+
+/// Variantes por confusión de grafemas: una regla y, en palabras de 6+ letras, dos reglas.
+/// Incluye la `h` muda (se quita, o se añade ante una vocal).
+fn spelling_variants(key: &str) -> Vec<String> {
+    fn once(word: &str, out: &mut Vec<String>) {
+        for &(from, to) in SPELLING_RULES {
+            let mut at = 0;
+            while let Some(i) = word[at..].find(from) {
+                let i = at + i;
+                let mut v = String::with_capacity(word.len() + 1);
+                v.push_str(&word[..i]);
+                v.push_str(to);
+                v.push_str(&word[i + from.len()..]);
+                out.push(v);
+                at = i + from.len().max(1);
+                if at >= word.len() {
+                    break;
+                }
+            }
+        }
+        // `h` muda: se añade delante de una vocal.
+        let chars: Vec<(usize, char)> = word.char_indices().collect();
+        for &(i, c) in &chars {
+            if "aeiou".contains(c) {
+                let mut v = word.to_string();
+                v.insert(i, 'h');
+                out.push(v);
+            }
+        }
+    }
+    let mut first = Vec::new();
+    once(key, &mut first);
+    let mut all = first.clone();
+    if key.chars().count() >= 6 {
+        for w in &first {
+            once(w, &mut all);
+        }
+    }
+    all.sort();
+    all.dedup();
+    all.retain(|w| !w.is_empty() && w != key);
+    all
+}
+
 /// Datos fijos del módulo: typos de 3 letras y palabras que no se tocan.
 #[derive(Debug)]
 pub struct TypoData {
     short: HashMap<String, String>,
+    /// Palabras pegadas de 4+ letras → las dos palabras (`aveces` → `a veces`).
+    glued: HashMap<String, String>,
     no_tocar: HashSet<String>,
+    /// Lo mismo para inglés (anglicismos no hay: jerga, marcas y términos técnicos).
+    no_tocar_en: HashSet<String>,
 }
 
 impl Default for TypoData {
     fn default() -> Self {
-        let short = TYPOS_TSV
+        let (short, glued): (HashMap<String, String>, HashMap<String, String>) = TYPOS_TSV
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
             .filter_map(|l| l.split_once('\t'))
             .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
-            .collect();
-        let no_tocar = NO_TOCAR
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(str::to_string)
-            .collect();
-        Self { short, no_tocar }
+            .partition(|(a, _)| a.chars().count() == 3);
+        let list = |text: &str| -> HashSet<String> {
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect()
+        };
+        Self {
+            short,
+            glued,
+            no_tocar: list(NO_TOCAR),
+            no_tocar_en: list(NO_TOCAR_EN),
+        }
     }
+}
+
+/// ¿La forma final conserva todas las tildes tecleadas (con su multiplicidad)?
+fn keeps_accents(typed: &[char], form: &str) -> bool {
+    let form = form.to_lowercase();
+    let mut left: Vec<char> = form.chars().collect();
+    typed.iter().all(|t| {
+        left.iter()
+            .position(|c| c == t)
+            .map(|i| left.swap_remove(i))
+            .is_some()
+    })
 }
 
 struct Cand {
     key: String,
     rank: u16,
     class: Class,
+}
+
+impl Cand {
+    /// Coste total: frecuencia y plausibilidad del error (menor = mejor).
+    fn cost(&self) -> f32 {
+        (f32::from(self.rank) + 1.0).ln() + self.class.penalty()
+    }
 }
 
 impl Dictionary {
@@ -161,11 +284,28 @@ impl Dictionary {
             .min()
     }
 
+    /// Palabras que nunca son typo, según el idioma del diccionario.
+    fn no_tocar(&self) -> &HashSet<String> {
+        if self.language == Language::EnUs {
+            &self.typos.no_tocar_en
+        } else {
+            &self.typos.no_tocar
+        }
+    }
+
     fn candidates(&self, typed: &str, lax: bool) -> Vec<Cand> {
         let key = strip_accents(&typed.to_lowercase());
         let chars: Vec<char> = key.chars().collect();
         let mut best: BTreeMap<String, Cand> = BTreeMap::new();
-        for (text, class) in variants(&chars, lax) {
+        // Las confusiones de grafemas son del español; en inglés solo hay errores de teclado.
+        let spelling = if self.language == Language::Es419 {
+            spelling_variants(&key)
+        } else {
+            Vec::new()
+        }
+        .into_iter()
+        .map(|t| (t, Class::Spelling));
+        for (text, class) in variants(&chars, lax).into_iter().chain(spelling) {
             if text == key || text.is_empty() {
                 continue;
             }
@@ -192,22 +332,59 @@ impl Dictionary {
         }
     }
 
+    /// Dos palabras escritas juntas (`aveces` → `a veces`), de la lista curada. Vale aunque lo
+    /// pegado figure en el léxico como palabra rara.
+    pub fn glued_fix(&self, typed: &str) -> Option<String> {
+        if self.language != Language::Es419 {
+            return None;
+        }
+        if !typed.chars().all(char::is_alphabetic) || typed.chars().skip(1).any(char::is_uppercase)
+        {
+            return None;
+        }
+        let key = strip_accents(&typed.to_lowercase());
+        self.typos.glued.get(&key).map(|two| match_case(typed, two))
+    }
+
     /// Autocorrección de un typo: solo con muy alta confianza (ver las constantes del módulo).
     /// El llamador debe haber comprobado que la palabra es desconocida y no es de nadie.
     pub fn typo_fix(&self, typed: &str) -> Option<String> {
+        self.typo_fix_with(typed, 0.0)
+    }
+
+    /// Como [`Dictionary::typo_fix`], con `extra_margin` nats más (o menos) de exigencia entre
+    /// el mejor candidato y el segundo (lo aprendido del usuario: si deshace mucho, sube).
+    pub fn typo_fix_with(&self, typed: &str, extra_margin: f32) -> Option<String> {
         let key = strip_accents(&typed.to_lowercase());
-        if key != typed.to_lowercase() {
-            return None; // lleva tildes tecleadas por el usuario: lo que quiso es suyo
+        // Tildes tecleadas por el usuario: lo que quiso es suyo, así que solo se corrige si la
+        // forma final las conserva todas (`aumenntó` → `aumentó`, pero `tambíen` se deja).
+        let typed_accents: Vec<char> = typed
+            .to_lowercase()
+            .chars()
+            .filter(|c| strip_accents(&c.to_string()) != c.to_string())
+            .collect();
+        if !typed_accents.is_empty() && key.chars().count() < 5 {
+            return None; // con tildes y pocas letras no hay base para adivinar
         }
         if !typed.chars().all(char::is_alphabetic)
             || typed.chars().skip(1).any(char::is_uppercase)
-            || self.typos.no_tocar.contains(&key)
-            || self.index.get(&key).is_some()
+            || self.no_tocar().contains(&key)
         {
+            return None;
+        }
+        let spanish = self.language == Language::Es419;
+        // Dos palabras pegadas (`aveces`): lista curada, aunque lo pegado figure en el léxico.
+        if spanish && let Some(two) = self.typos.glued.get(&key) {
+            return Some(match_case(typed, two));
+        }
+        if self.index.get(&key).is_some() {
             return None;
         }
         let n = key.chars().count();
         if n == 3 {
+            if !spanish {
+                return None;
+            }
             let f = self.typos.short.get(&key)?;
             return Some(match_case(typed, f));
         }
@@ -219,21 +396,27 @@ impl Dictionary {
         } else {
             AUTO_MAX_RANK
         };
-        let cands: Vec<Cand> = self
+        let mut cands: Vec<Cand> = self
             .candidates(typed, false)
             .into_iter()
             .filter(|c| c.rank <= max_rank)
             .collect();
+        cands.sort_by(|a, b| {
+            a.cost()
+                .total_cmp(&b.cost())
+                .then_with(|| a.key.cmp(&b.key))
+        });
         let best = cands.first()?;
         if n < best.class.min_len() {
             return None;
         }
         if let Some(second) = cands.get(1)
-            && u32::from(second.rank) + 1 < DOMINANCE * (u32::from(best.rank) + 1)
+            && second.cost() - best.cost() < MARGIN + extra_margin
         {
             return None; // empate: ninguno domina
         }
-        self.typo_form(&best.key, typed)
+        let form = self.typo_form(&best.key, typed)?;
+        keeps_accents(&typed_accents, &form).then_some(form)
     }
 
     /// Sugerencias para el ciclo del atajo: reglas laxas, hasta [`MAX_CYCLE`].
@@ -259,7 +442,50 @@ impl Dictionary {
                 break;
             }
         }
+        // Distancia 2 (S21m): solo si la 1 no dio nada, solo para sugerir (nunca autocorrige) y
+        // solo en palabras de 6+ letras, donde dos errores son verosímiles y no todo está a 2.
+        if out.is_empty() && key.chars().count() >= 6 {
+            out = self.distance_two(typed, &key);
+        }
         out
+    }
+
+    /// Candidatos a dos errores de teclado: del primer paso solo los plausibles (vecina de
+    /// teclado, transposición, repetida); del segundo, todas las variantes. Acotado: ~20 000
+    /// consultas al `fst`.
+    fn distance_two(&self, typed: &str, key: &str) -> Vec<String> {
+        let first: HashSet<String> = variants(&key.chars().collect::<Vec<_>>(), false)
+            .into_iter()
+            .filter(|(_, c)| *c != Class::Omission)
+            .map(|(t, _)| t)
+            .filter(|t| t != key && !t.is_empty())
+            .collect();
+        let mut found: BTreeMap<String, u16> = BTreeMap::new();
+        for mid in &first {
+            let chars: Vec<char> = mid.chars().collect();
+            for (text, _) in variants(&chars, false) {
+                if text == key || text.is_empty() || found.contains_key(&text) {
+                    continue;
+                }
+                if let Some(rank) = self.key_rank(&text)
+                    && rank <= AUTO_MAX_RANK
+                {
+                    found.insert(text, rank);
+                }
+            }
+        }
+        let mut v: Vec<(u16, String)> = found.into_iter().map(|(k, r)| (r, k)).collect();
+        v.sort();
+        v.into_iter()
+            .take(MAX_CYCLE)
+            .map(|(_, k)| {
+                let form = match self.lookup(&k) {
+                    Lookup::Unambiguous(f) => f,
+                    _ => k,
+                };
+                match_case(typed, &form)
+            })
+            .collect()
     }
 }
 
@@ -319,7 +545,21 @@ mod tests {
         assert_eq!(d.typo_fix("Hoal"), Some("Hola".into()));
         assert_eq!(d.typo_fix("HOAL"), None, "mayúsculas: no se toca");
         assert_eq!(d.typo_fix("hoal2"), None);
-        assert_eq!(d.typo_fix("hóal"), None, "con tilde tecleada");
+        assert_eq!(
+            d.typo_fix("hóal"),
+            None,
+            "tilde tecleada que la forma final pierde"
+        );
+        assert_eq!(
+            d.typo_fix("páigna").as_deref(),
+            Some("página"),
+            "la forma final conserva la tilde tecleada"
+        );
+        assert_eq!(
+            d.typo_fix("óigna"),
+            None,
+            "la tilde tecleada no está en la forma final"
+        );
     }
 
     #[test]
@@ -329,6 +569,52 @@ mod tests {
         assert_eq!(d.typo_fix("lso").as_deref(), Some("los"));
         assert_eq!(d.typo_fix("xyz"), None);
         assert_eq!(d.typo_fix("github"), None);
+    }
+
+    #[test]
+    fn el_margen_extra_no_cambia_lo_inequivoco() {
+        let d = dict();
+        // Con un solo candidato no hay segundo contra quien medir el margen.
+        for extra in [-3.0, 0.0, 5.0] {
+            assert_eq!(d.typo_fix_with("hoal", extra).as_deref(), Some("hola"));
+        }
+        assert_eq!(d.typo_fix("hoal"), d.typo_fix_with("hoal", 0.0));
+        // Las reglas de longitud y rango siguen mandando aunque el margen se afloje.
+        assert_eq!(d.typo_fix_with("casu", -99.0), None);
+    }
+
+    #[test]
+    fn la_distancia_2_solo_sugiere() {
+        let d = dict();
+        // `trbaajoo`: transposición y letra repetida a la vez → `trabajo`.
+        assert_eq!(d.typo_fix("trbaajoo"), None, "nunca se autocorrige");
+        assert_eq!(
+            d.typo_suggestions("trbaajoo").first().map(String::as_str),
+            Some("trabajo")
+        );
+        // Palabras cortas: no se adivina a dos errores.
+        assert!(d.typo_suggestions("hlao").is_empty() || d.typo_suggestions("hlao")[0] == "hola");
+    }
+
+    #[test]
+    fn palabras_pegadas_valen_dos_palabras() {
+        let d = dict();
+        assert_eq!(d.typo_fix("porfavor").as_deref(), Some("por favor"));
+        assert_eq!(d.typo_fix("Porfavor").as_deref(), Some("Por favor"));
+        assert_eq!(d.typo_fix("atravez").as_deref(), Some("a través"));
+        assert_eq!(d.typo_fix("PORFAVOR"), None, "mayúsculas: no se toca");
+        assert_eq!(d.typo_fix("porfavor1"), None);
+    }
+
+    #[test]
+    fn confusiones_de_grafemas() {
+        let d = dict();
+        assert_eq!(d.typo_fix("pajina").as_deref(), Some("página"));
+        assert_eq!(d.typo_fix("kasa"), None, "4 letras: demasiado corta");
+        let v = super::spelling_variants("hacer");
+        assert!(v.contains(&"aser".to_string()) || v.contains(&"acer".to_string()));
+        assert!(super::spelling_variants("vaca").contains(&"baca".to_string()));
+        assert!(super::spelling_variants("aser").contains(&"haser".to_string()));
     }
 
     #[test]
