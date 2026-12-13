@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-fst = "0.4.7"
+fst = { version = "0.4.7", features = ["levenshtein"] }
 
 [lints]
 workspace = true

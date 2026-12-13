@@ -421,6 +421,16 @@ impl Dictionary {
 
     /// Sugerencias para el ciclo del atajo: reglas laxas, hasta [`MAX_CYCLE`].
     pub fn typo_suggestions(&self, typed: &str) -> Vec<String> {
+        self.suggestions(typed, true)
+    }
+
+    /// Como [`Dictionary::typo_suggestions`] sin la distancia 2 (≈ 0,3 ms en vez de ≈ 11 ms):
+    /// para lo que se calcula en cada palabra que se escribe (las preguntas de la píldora).
+    pub fn typo_suggestions_quick(&self, typed: &str) -> Vec<String> {
+        self.suggestions(typed, false)
+    }
+
+    fn suggestions(&self, typed: &str, deep: bool) -> Vec<String> {
         let key = strip_accents(&typed.to_lowercase());
         if key.chars().count() < 3 || !typed.chars().all(char::is_alphabetic) {
             return Vec::new();
@@ -444,41 +454,50 @@ impl Dictionary {
         }
         // Distancia 2 (S21m): solo si la 1 no dio nada, solo para sugerir (nunca autocorrige) y
         // solo en palabras de 6+ letras, donde dos errores son verosímiles y no todo está a 2.
-        if out.is_empty() && key.chars().count() >= 6 {
+        if deep && out.is_empty() && key.chars().count() >= 6 {
             out = self.distance_two(typed, &key);
         }
         out
     }
 
-    /// Candidatos a dos errores de teclado: del primer paso solo los plausibles (vecina de
-    /// teclado, transposición, repetida); del segundo, todas las variantes. Acotado: ~20 000
-    /// consultas al `fst`.
+    /// Candidatos a dos errores (S21m): inserción, omisión, sustitución o transposición, como
+    /// en Damerau-Levenshtein. Se buscan en el `fst` con un autómata de Levenshtein (la palabra
+    /// y sus transposiciones, que el autómata cuenta como dos cambios), se miden con la
+    /// distancia exacta y se ordenan por (distancia, frecuencia). Sin recorrer el diccionario.
     fn distance_two(&self, typed: &str, key: &str) -> Vec<String> {
-        let first: HashSet<String> = variants(&key.chars().collect::<Vec<_>>(), false)
-            .into_iter()
-            .filter(|(_, c)| *c != Class::Omission)
-            .map(|(t, _)| t)
-            .filter(|t| t != key && !t.is_empty())
-            .collect();
-        let mut found: BTreeMap<String, u16> = BTreeMap::new();
-        for mid in &first {
-            let chars: Vec<char> = mid.chars().collect();
-            for (text, _) in variants(&chars, false) {
-                if text == key || text.is_empty() || found.contains_key(&text) {
+        const CAP: usize = 4_000;
+        let chars: Vec<char> = key.chars().collect();
+        let mut seeds: Vec<(String, u32)> = vec![(key.to_string(), 2)];
+        for i in 0..chars.len().saturating_sub(1) {
+            if chars[i] != chars[i + 1] {
+                let mut v = chars.clone();
+                v.swap(i, i + 1);
+                seeds.push((v.into_iter().collect(), 1));
+            }
+        }
+        let mut found: BTreeMap<String, (u8, u16)> = BTreeMap::new();
+        for (seed, d) in &seeds {
+            for cand in self.index.fuzzy(seed, *d, CAP) {
+                if cand == key || found.contains_key(&cand) {
                     continue;
                 }
-                if let Some(rank) = self.key_rank(&text)
+                let dist = osa_distance(&chars, &cand.chars().collect::<Vec<_>>());
+                if dist > 2 {
+                    continue;
+                }
+                if let Some(rank) = self.key_rank(&cand)
                     && rank <= AUTO_MAX_RANK
                 {
-                    found.insert(text, rank);
+                    found.insert(cand, (dist as u8, rank));
                 }
             }
         }
-        let mut v: Vec<(u16, String)> = found.into_iter().map(|(k, r)| (r, k)).collect();
+        let mut v: Vec<(u8, u16, String)> =
+            found.into_iter().map(|(k, (d, r))| (d, r, k)).collect();
         v.sort();
         v.into_iter()
             .take(MAX_CYCLE)
-            .map(|(_, k)| {
+            .map(|(_, _, k)| {
                 let form = match self.lookup(&k) {
                     Lookup::Unambiguous(f) => f,
                     _ => k,
@@ -487,6 +506,30 @@ impl Dictionary {
             })
             .collect()
     }
+}
+
+/// Distancia de Damerau-Levenshtein restringida (transposición de dos letras contiguas = 1).
+fn osa_distance(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1)
+                .min(d[i][j - 1] + 1)
+                .min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[n][m]
 }
 
 #[cfg(test)]

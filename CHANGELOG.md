@@ -2,6 +2,13 @@
 
 Formato basado en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
 
+## [1.1.1] — 2026-12-13
+
+### Cambiado
+- Arreglo: el `¿`/`¡` ahora también cierra solo cuando ya hay texto en la línea y pulsaste con el ratón o las flechas (antes el primer `¿` tras un clic no insertaba el `?`). Solo se omite si justo antes tecleaste una letra (`hola¿`).
+- `espana` → `España`: la regla de la `ñ` también corrige nombres propios frecuentes. Las sugerencias a dos errores (solo con el atajo) ahora cubren cualquier tipo de error y se ordenan por distancia y frecuencia.
+- Más tildes: unas 50 formas nuevas con corrección segura (futuros como `llamare` → `llamaré`, imperativos con pronombre como `dejame` → `déjame`, `tenia`, `sera`, `ojala`, `unicamente`…) y 6 más que solo ofrece el atajo (`ingles`, `seria`…).
+- Tilde diacrítica con reglas fijas: `para el,` → `para él,`, `nada mas` → `nada más`, `me de` → `me dé`, `yo se` → `yo sé`, `eres tu` → `eres tú`. Solo con la puntuación pegada (`, ; : ? !`) o con una palabra anterior que no deja duda; si lo deshaces, ESGRAM lo aprende.
 ## [1.1.0] — 2026-12-12
 
 ### Cambiado

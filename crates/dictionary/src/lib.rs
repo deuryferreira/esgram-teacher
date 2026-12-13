@@ -316,7 +316,9 @@ impl Dictionary {
                 let frequent = f.rank != NO_RANK
                     && f.rank <= ENIE_MAX_RANK
                     && typed_rank.is_none_or(|r| u32::from(f.rank) * ENIE_DOMINANCE < u32::from(r));
-                if is_lowercase(&f.text) && frequent && !found.iter().any(|g| g.text == f.text) {
+                // Minúscula (`mañana`) o nombre propio frecuente (`espana` → `España`).
+                let word_like = is_lowercase(&f.text) || is_capitalized(&f.text);
+                if word_like && frequent && !found.iter().any(|g| g.text == f.text) {
                     found.push(f);
                 }
             }
@@ -433,6 +435,12 @@ fn prune_rare(candidates: Vec<Form>) -> Vec<Form> {
         .into_iter()
         .filter(|f| f.rank != NO_RANK && u32::from(f.rank) <= limit)
         .collect()
+}
+
+/// `España`: primera letra en mayúscula y el resto en minúscula.
+fn is_capitalized(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(char::is_uppercase) && chars.all(char::is_lowercase)
 }
 
 fn is_lowercase(word: &str) -> bool {

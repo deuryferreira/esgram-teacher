@@ -1,10 +1,10 @@
 ﻿; Instalador de ESGRAM (Inno Setup 6). Se compila con scripts\release.ps1 o a mano:
-;   ISCC.exe /DAppVersion=1.1.0 installer\esgram.iss
+;   ISCC.exe /DAppVersion=1.1.1 installer\esgram.iss
 ; Instala por usuario, sin permisos de administrador. No toca %APPDATA%\esgram (config y
 ; lo aprendido se conservan al actualizar y al desinstalar).
 
 #ifndef AppVersion
-  #define AppVersion "1.1.0"
+  #define AppVersion "1.1.1"
 #endif
 #define AppName "ESGRAM"
 #define Root ".."

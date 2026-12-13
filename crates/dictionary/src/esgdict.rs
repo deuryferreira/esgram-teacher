@@ -155,6 +155,32 @@ impl Index {
     }
 
     /// Formas válidas para una clave (minúsculas, sin tildes), más frecuentes primero.
+    /// Claves a distancia de Levenshtein ≤ `dist` de `key` (autómata sobre el `fst`: no recorre
+    /// el diccionario). Se corta en `cap` resultados; sin resultados si el autómata no se puede
+    /// construir (palabra enorme).
+    pub fn fuzzy(&self, key: &str, dist: u32, cap: usize) -> Vec<String> {
+        use fst::automaton::{Automaton, Str};
+        use fst::{IntoStreamer, Streamer, automaton::Levenshtein};
+        let Ok(lev) = Levenshtein::new(key, dist) else {
+            return Vec::new();
+        };
+        // La primera letra se da por buena: es donde menos se falla, y fijarla poda el recorrido
+        // del `fst` (sin ello, 1-6 ms por palabra).
+        let first: String = key.chars().take(1).collect();
+        let automaton = Str::new(&first).starts_with().intersection(lev);
+        let mut stream = self.map.search(automaton).into_stream();
+        let mut out = Vec::new();
+        while let Some((k, _)) = stream.next() {
+            if let Ok(k) = std::str::from_utf8(k) {
+                out.push(k.to_string());
+            }
+            if out.len() >= cap {
+                break;
+            }
+        }
+        out
+    }
+
     pub fn get(&self, key: &str) -> Option<Vec<Form>> {
         let value = self.map.get(key.as_bytes())?;
         if value & 1 == 1 {

@@ -308,7 +308,12 @@ impl Engine {
         if self.seen_unknown.len() > 256 {
             self.seen_unknown.clear();
         }
-        if let Some(fixed) = self.dictionary.typo_suggestions(typed).into_iter().next() {
+        if let Some(fixed) = self
+            .dictionary
+            .typo_suggestions_quick(typed)
+            .into_iter()
+            .next()
+        {
             if !self.profile.is_exception(typed, &fixed) {
                 self.post_question(Question::ConfirmFix {
                     typed: typed.to_string(),
@@ -837,6 +842,21 @@ impl Engine {
             }
             other => other,
         };
+        // Tilde diacrítica con reglas fijas (S22): `nada mas` → `nada más`, `para el,` → `para él,`.
+        let fixed = match fixed {
+            None if !unknown
+                && !self.vetoed()
+                && self.dictionary.language() == Language::Es419
+                && !explicit =>
+            {
+                let prev = self.context_before(self.line.segs.len());
+                context::diacritic_fix(prev.as_deref(), &typed, delimiter)
+                    .map(|f| case_like(&typed, f))
+                    .filter(|f| !self.profile.is_exception(&typed, f))
+                    .map(|f| (f, Origin::Context))
+            }
+            other => other,
+        };
         // Contexto aprendido (S13): `todo esta` → `todo está`, solo con confianza alta.
         let mut ctx_prev = None;
         let fixed = match fixed {
@@ -1019,12 +1039,10 @@ impl Engine {
     /// Delimitador sin palabra delante (`", "`, `¿`, `?` tras otro signo...).
     fn bare_delimiter(&mut self, delimiter: char) -> Vec<EditAction> {
         let mut actions = Vec::new();
-        // Solo se autocierra si se sabe que antes del `¿` no hay una letra (¿duplicaría?).
-        let prev_is_known_non_letter = match self.line.segs.last() {
-            Some(Seg::Punct(_)) => true,
-            Some(Seg::Word { .. }) => false,
-            None => self.line.reliable_start,
-        };
+        // No se autocierra si se sabe que justo antes hay una letra (`hola¿`: no es una pregunta
+        // que se abre). Si no se sabe qué hay antes (tras un clic o una flecha, con texto ya
+        // escrito en la línea), sí: quien escribe `¿` casi siempre abre una pregunta.
+        let prev_is_known_non_letter = !matches!(self.line.segs.last(), Some(Seg::Word { .. }));
         let closer = match delimiter {
             '¿' => Some('?'),
             '¡' => Some('!'),
@@ -1744,7 +1762,7 @@ mod tests {
         assert_eq!(typed("¿Como estas?"), "¿Cómo estás?");
         assert_eq!(typed("¿donde esta?"), "¿dónde está?");
         // `estas` no cierra la pregunta: no se toca.
-        assert_eq!(typed("¿como estas tu?"), "¿cómo estas tu?");
+        assert_eq!(typed("¿como estas tu?"), "¿cómo estas tú?");
     }
 
     #[test]
@@ -1818,7 +1836,7 @@ mod tests {
     fn r2_solo_reescribe_la_oracion_actual() {
         assert_eq!(retro("hola. como estas?"), "hola. ¿cómo estás?");
         assert_eq!(retro("Que? Como estas?"), "¿Qué? ¿Cómo estás?");
-        assert_eq!(retro("Si? Como estas?"), "Si? ¿Cómo estás?");
+        assert_eq!(retro("Si? Como estas?"), "Sí? ¿Cómo estás?");
         assert_eq!(retro("Me voy. Vienes manana?"), "Me voy. ¿Vienes manana?");
     }
 
@@ -1874,7 +1892,7 @@ mod tests {
 
     #[test]
     fn r7_oraciones_con_apertura_o_borradas_a_mano() {
-        assert_eq!(retro("¿que haces? y tu?"), "¿qué haces? y tu?");
+        assert_eq!(retro("¿que haces? y tu?"), "¿qué haces? y tú?");
         assert_eq!(retro("hola. {bs}{bs}, como estas?"), "hola, ¿cómo estás?");
     }
 
@@ -1932,9 +1950,13 @@ mod tests {
     }
 
     #[test]
-    fn a4_sin_contexto_conocido_no_se_autocierra() {
-        assert_eq!(close("{reset}¿"), "¿|");
-        assert_eq!(close("hola¿"), "hola¿|"); // pegado a una letra: ¿duplicaría?
+    fn a4_tras_un_clic_con_texto_previo_se_autocierra_y_pegado_a_una_letra_no() {
+        // Tras un clic en una línea con texto no se sabe qué hay antes: se cierra igual.
+        assert_eq!(close("{reset}¿"), "¿|?");
+        assert_eq!(close("{reset}¿como estas?"), "¿cómo estás?|");
+        assert_eq!(close("{reset}hola ¿"), "hola ¿|?");
+        // Pegado a una letra que sí se escribió: no es una pregunta que se abre.
+        assert_eq!(close("hola¿"), "hola¿|");
         assert_eq!(close("{start}¿"), "¿|?");
     }
 
@@ -2669,6 +2691,52 @@ mod tests {
             crate::sim::run_script(&mut e, "hoal ");
             assert_eq!(e.question(), None);
         }
+    }
+
+    fn tilde_engine() -> Engine {
+        let words = [
+            "el", "él", "para", "nada", "más", "mas", "me", "de", "dé", "casa", "yo", "se", "sé",
+            "eres", "tu", "tú",
+        ];
+        let mut grouped: std::collections::BTreeMap<String, Vec<Form>> = Default::default();
+        for (i, w) in words.iter().enumerate() {
+            grouped
+                .entry(esgram_dictionary::strip_accents(w))
+                .or_default()
+                .push(Form {
+                    text: (*w).to_string(),
+                    rank: 10 + i as u16,
+                });
+        }
+        Engine::new(Dictionary::from_entries(grouped.into_iter().collect()).unwrap())
+    }
+
+    #[test]
+    fn la_tilde_diacritica_con_reglas_fijas() {
+        let mut e = tilde_engine();
+        assert_eq!(
+            crate::sim::run_script(&mut e, "para el, nada mas ").text(),
+            "para él, nada más "
+        );
+        let mut e = tilde_engine();
+        assert_eq!(
+            crate::sim::run_script(&mut e, "que me de casa yo se eres tu ").text(),
+            "que me dé casa yo sé eres tú "
+        );
+    }
+
+    #[test]
+    fn la_tilde_diacritica_no_toca_lo_dudoso_y_se_deshace() {
+        let mut e = tilde_engine();
+        assert_eq!(
+            crate::sim::run_script(&mut e, "para el casa lo de ayer ").text(),
+            "para el casa lo de ayer "
+        );
+        let mut e = tilde_engine();
+        assert_eq!(
+            crate::sim::run_script(&mut e, "nada mas {deshacer}").text(),
+            "nada mas "
+        );
     }
 
     #[test]

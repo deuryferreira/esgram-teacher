@@ -254,3 +254,84 @@ mod tests {
         assert!(run("¿de a y donde ").is_empty());
     }
 }
+
+/// Tilde diacrítica con reglas fijas (S22): `el`/`él`, `tu`/`tú`, `mas`/`más`, `se`/`sé`…
+/// Son palabras válidas sin tilde, así que el diccionario nunca las corrige; aquí solo se corrige
+/// cuando la situación no deja duda, y nunca más allá:
+///
+/// - **Signo de puntuación pegado** (`, ; : ? !`): `el`, `tu`, `si`, `te`, `se`, `aun`, `mas`
+///   nunca terminan una frase sin tilde (`para él,` `no lo sé?`). Se omite el punto (`el.txt`) y
+///   `mi` solo tras preposición (`do, re, mi,` es música).
+/// - **Palabra anterior que lo decide**: `nada mas` → `más`, `me de` → `me dé`, `yo se` → `yo sé`,
+///   `eres tu` → `eres tú`.
+///
+/// `prev` va en minúsculas. Devuelve la forma sin ajustar mayúsculas.
+pub fn diacritic_fix(prev: Option<&str>, typed: &str, delimiter: char) -> Option<&'static str> {
+    let word = typed.to_lowercase();
+    let after_punct = matches!(delimiter, ',' | ';' | ':' | '?' | '!');
+    let prev = prev.unwrap_or("");
+    let by_prev = |set: &[&str]| set.contains(&prev);
+    match word.as_str() {
+        "el" if after_punct => Some("él"),
+        "tu" if after_punct || by_prev(&["eres", "fuiste", "eras", "serás", "seras"]) => {
+            Some("tú")
+        }
+        "si" if after_punct => Some("sí"),
+        "te" if after_punct => Some("té"),
+        "se" if after_punct || by_prev(&["yo", "lo"]) => Some("sé"),
+        "aun" if after_punct => Some("aún"),
+        "mi" if after_punct && by_prev(&PREPOSITIONS) => Some("mí"),
+        "mas"
+            if after_punct
+                || by_prev(&[
+                    "nada", "nadie", "algo", "alguien", "vez", "mucho", "mucha", "muchos",
+                    "muchas", "poco", "nunca", "siempre", "por", "ni", "no", "ya",
+                ]) =>
+        {
+            Some("más")
+        }
+        "de" if by_prev(&["me", "te", "le", "nos", "les"]) => Some("dé"),
+        _ => None,
+    }
+}
+
+const PREPOSITIONS: [&str; 9] = [
+    "a", "para", "por", "sin", "de", "en", "entre", "hacia", "ante",
+];
+
+#[cfg(test)]
+mod diacritic_tests {
+    use super::diacritic_fix as f;
+
+    #[test]
+    fn con_puntuacion_pegada() {
+        assert_eq!(f(Some("para"), "el", ','), Some("él"));
+        assert_eq!(f(None, "si", '?'), Some("sí"));
+        assert_eq!(f(Some("no"), "se", '!'), Some("sé"));
+        assert_eq!(f(Some("y"), "tu", ':'), Some("tú"));
+        assert_eq!(f(Some("todavia"), "aun", ','), Some("aún"));
+        assert_eq!(f(Some("nada"), "mas", ';'), Some("más"));
+        assert_eq!(f(Some("a"), "mi", ','), Some("mí"));
+    }
+
+    #[test]
+    fn sin_ella_o_con_punto_no_se_toca() {
+        assert_eq!(f(Some("para"), "el", ' '), None);
+        assert_eq!(f(Some("para"), "el", '.'), None); // el.txt
+        assert_eq!(f(Some("re"), "mi", ','), None); // do, re, mi,
+        assert_eq!(f(None, "mi", ','), None);
+        assert_eq!(f(Some("casa"), "de", ','), None);
+    }
+
+    #[test]
+    fn la_palabra_anterior_decide() {
+        assert_eq!(f(Some("nada"), "mas", ' '), Some("más"));
+        assert_eq!(f(Some("cada"), "vez", ' '), None);
+        assert_eq!(f(Some("vez"), "mas", ' '), Some("más"));
+        assert_eq!(f(Some("me"), "de", ' '), Some("dé"));
+        assert_eq!(f(Some("yo"), "se", ' '), Some("sé"));
+        assert_eq!(f(Some("eres"), "tu", ' '), Some("tú"));
+        assert_eq!(f(Some("es"), "tu", ' '), None);
+        assert_eq!(f(Some("lo"), "de", ' '), None); // lo de ayer
+    }
+}

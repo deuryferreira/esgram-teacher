@@ -22,6 +22,58 @@ titulo	auto	título
 articulo	auto	artículo
 capitulo	auto	capítulo
 
+# --- S22: futuros, imperativos con pronombre y otras formas con tilde casi siempre (la sin tilde es arcaica o inexistente) ---
+tenia	auto	tenía
+tenias	auto	tenías
+sera	auto	será
+seras	auto	serás
+mio	auto	mío
+salio	auto	salió
+salia	auto	salía
+victima	auto	víctima
+victimas	auto	víctimas
+frio	auto	frío
+ojala	auto	ojalá
+unicamente	auto	únicamente
+dejame	auto	déjame
+dejalo	auto	déjalo
+dejale	auto	déjale
+callate	auto	cállate
+quedate	auto	quédate
+ayudame	auto	ayúdame
+calmate	auto	cálmate
+mirame	auto	mírame
+olvidalo	auto	olvídalo
+llamame	auto	llámame
+levantate	auto	levántate
+largate	auto	lárgate
+cogelo	auto	cógelo
+llamare	auto	llamaré
+dejare	auto	dejaré
+llevare	auto	llevaré
+podre	auto	podré
+matare	auto	mataré
+hablare	auto	hablaré
+quedare	auto	quedaré
+encontrare	auto	encontraré
+intentare	auto	intentaré
+esperare	auto	esperaré
+ayudare	auto	ayudaré
+pagare	auto	pagaré
+encargare	auto	encargaré
+enviare	auto	enviaré
+contare	auto	contaré
+necesitare	auto	necesitaré
+ocupare	auto	ocuparé
+explicare	auto	explicaré
+echare	auto	echaré
+empezare	auto	empezaré
+empece	auto	empecé
+arboles	auto	árboles
+japones	auto	japonés
+champan	auto	champán
+musico	auto	músico
+
 # --- ciclo: ambas formas son de uso real; solo se ordena el atajo (nunca se autocorrige) ---
 publico	ciclo	público, publicó, publico
 practica	ciclo	práctica, practica
@@ -41,6 +93,12 @@ mama	ciclo	mamá, mama
 papa	ciclo	papá, papa
 mas	ciclo	más, mas
 solo	ciclo	solo, sólo
+ingles	ciclo	inglés, ingles
+cayo	ciclo	cayó, cayo
+medica	ciclo	médica, medica
+vinculo	ciclo	vínculo, vinculó, vinculo
+sabia	ciclo	sabía, sabia
+seria	ciclo	sería, seria
 
 # --- nunca: ortografía de 2010 sin tilde (no deben tocarse aunque falten en el léxico) ---
 guion	nunca

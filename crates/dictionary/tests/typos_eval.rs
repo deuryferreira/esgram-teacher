@@ -776,3 +776,86 @@ fn ingles_no_toca_jerga_ni_marcas() {
     }
     assert!(touched.is_empty(), "palabras tocadas: {touched:?}");
 }
+
+/// Herramienta de curación (S22): palabras con tilde de las más frecuentes cuya forma sin tilde
+/// también es válida pero mucho más rara (candidatas a regla `auto` en `overrides.tsv`).
+#[test]
+#[ignore = "herramienta de curación, no una prueba"]
+fn candidatos_de_tilde() {
+    let Some((dict, words)) = load() else {
+        return;
+    };
+    for w in words.iter().take(30_000) {
+        let plain = strip_accents(w);
+        if plain == *w {
+            continue;
+        }
+        let forms = dict.forms(&plain);
+        let rank_of = |t: &str| forms.iter().find(|f| f.text == t).map(|f| f.rank);
+        if let (Some(a), Some(p)) = (rank_of(w), rank_of(&plain))
+            && u32::from(p) >= u32::from(a).max(1) * 8
+        {
+            eprintln!("TILDE\t{plain}\t{w}\t{a}\t{p}");
+        }
+    }
+}
+
+/// Ejemplos de la especificación externa del corrector (kasa, tecaldo…): qué hace hoy cada uno
+/// con la autocorrección y con las sugerencias, y cuánto tarda la distancia 2.
+#[test]
+fn ejemplos_de_la_especificacion() {
+    let Some((dict, _)) = load() else {
+        return;
+    };
+    for w in [
+        "kasa",
+        "tecaldo",
+        "algortimo",
+        "desarollo",
+        "cancion",
+        "espana",
+        "teclado",
+        "desarrollo",
+    ] {
+        let t0 = std::time::Instant::now();
+        let auto = dict.typo_fix(w);
+        let sug = dict.typo_suggestions(w);
+        eprintln!(
+            "SPEC {w:12} auto={auto:?} sugerencias={sug:?} lookup={:?} ({:?})",
+            dict.lookup(w),
+            t0.elapsed()
+        );
+    }
+    // Distancia 2: palabras largas con dos errores, sin candidato a distancia 1.
+    for w in [
+        "tecalodo",
+        "algortiimo",
+        "desarolllo",
+        "corrcetor",
+        "computdaora",
+        "programacoin",
+    ] {
+        let t0 = std::time::Instant::now();
+        let sug = dict.typo_suggestions(w);
+        eprintln!("SPEC2 {w:14} {sug:?} {:?}", t0.elapsed());
+    }
+}
+
+#[test]
+#[ignore = "herramienta de curación, no una prueba"]
+fn formas_de_espana() {
+    let Some((dict, _)) = load() else {
+        return;
+    };
+    for w in [
+        "españa", "espana", "mexico", "méxico", "peru", "perú", "colombia", "panama",
+    ] {
+        eprintln!(
+            "FORMS {w}: {:?}",
+            dict.forms(w)
+                .iter()
+                .map(|f| (&f.text, f.rank))
+                .collect::<Vec<_>>()
+        );
+    }
+}
